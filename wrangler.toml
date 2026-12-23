@@ -11,7 +11,7 @@ run_worker_first = ["/api/*"]
 [[d1_databases]]
 binding = "DB"
 database_name = "smartleave-db"
-database_id = "c5312caa-ea04-4805-8f6c-9cc319c4a149"
+database_id = "b00a2e5c-3d0a-48bd-aa62-da1a142f3b78"
 
 [vars]
 
