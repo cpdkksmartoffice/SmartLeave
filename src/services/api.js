@@ -396,6 +396,25 @@ class ApiService {
       }),
     });
   }
+
+  // ==========================================
+  // 8. สถานะและการใช้งานฐานข้อมูล Cloudflare D1 (Admin Only)
+  // ==========================================
+  async getD1Usage({ period = 'daily', source = 'auto', days = 30 } = {}) {
+    const params = new URLSearchParams();
+    if (period) params.set('period', period);
+    if (source) params.set('source', source);
+    if (days) params.set('days', String(days));
+    const qs = params.toString();
+    return this.request(`/admin/d1-usage${qs ? `?${qs}` : ''}`);
+  }
+
+  async saveD1UsageConfig(config) {
+    return this.request('/admin/d1-usage/config', {
+      method: 'POST',
+      body: JSON.stringify(config || {}),
+    });
+  }
 }
 
 export const api = new ApiService();

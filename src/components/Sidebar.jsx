@@ -20,6 +20,7 @@ import {
   PanelLeftClose,
   MessageSquare,
   Trash2,
+  Database,
 } from 'lucide-react';
 import { useLeave } from '../context/LeaveContext';
 
@@ -73,6 +74,7 @@ export default function Sidebar({ mobileOpen, setMobileOpen, desktopOpen = true,
     { id: 'reports', label: 'รายงานสถิติการลา', icon: BarChart3 },
     { id: 'pdf-layout', label: 'ตั้งค่าฟอร์ม PDF', icon: FileSliders },
     { id: 'line-oa', label: 'แจ้งเตือน LINE OA', icon: MessageSquare },
+    { id: 'd1-usage', label: 'สถานะฐานข้อมูล D1', icon: Database },
     {
       id: 'trash',
       label: 'ถังขยะ',

@@ -18,6 +18,7 @@ import ReportsView from './components/views/ReportsView';
 import SettingsView from './components/views/SettingsView';
 import PdfLayoutEditorView from './components/views/PdfLayoutEditorView';
 import LineOaSettingsView from './components/views/LineOaSettingsView';
+import AdminD1UsageView from './components/views/AdminD1UsageView';
 import AdminTrashView from './components/views/AdminTrashView';
 import AdminHolidaysView from './components/views/AdminHolidaysView';
 import LeaveSummaryView from './components/views/LeaveSummaryView';
@@ -55,6 +56,8 @@ function MainLayout() {
         return isAdmin ? <PdfLayoutEditorView /> : <DashboardView />;
       case 'line-oa':
         return isAdmin ? <LineOaSettingsView /> : <DashboardView />;
+      case 'd1-usage':
+        return isAdmin ? <AdminD1UsageView /> : <DashboardView />;
       case 'trash':
         return isAdmin ? <AdminTrashView /> : <DashboardView />;
       case 'settings':

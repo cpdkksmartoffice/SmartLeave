@@ -1784,6 +1784,7 @@ async function autoMigrateDatabase(db) {
   `).run().catch(() => { });
 
   await ensureTrashTable(db);
+  await ensureD1UsageTable(db);
 
   for (const [table, specs] of Object.entries(SCHEMA_COLUMNS)) {
     await ensureTableColumns(db, table, specs);
@@ -2681,6 +2682,907 @@ function computeTrashRemainingDays(expiresAtStr) {
   return Math.max(0, Math.ceil(diffMs / (1000 * 60 * 60 * 24)));
 }
 
+// =====================================================================
+// CLOUDFLARE D1 USAGE & QUOTA TRACKER + ANALYTICS API
+// =====================================================================
+const D1_ANALYTICS_CONFIG_KEY = 'cloudflare_d1_analytics_config_v1';
+
+const D1_PLAN_LIMITS = {
+  free: {
+    id: 'free',
+    label: 'Workers Free Plan',
+    rowsReadPerDay: 5_000_000,
+    rowsWrittenPerDay: 100_000,
+    rowsReadPerMonth: null,
+    rowsWrittenPerMonth: null,
+    maxDbSizeBytes: 500 * 1024 * 1024, // 500 MB ต่อฐานข้อมูล
+    accountStorageBytes: 5 * 1024 * 1024 * 1024, // 5 GB รวมทั้งบัญชี
+    maxDatabases: 10,
+    queriesPerInvocation: 50,
+    timeTravelDays: 7,
+  },
+  paid: {
+    id: 'paid',
+    label: 'Workers Paid Plan ($5/เดือน)',
+    rowsReadPerDay: null,
+    rowsWrittenPerDay: null,
+    rowsReadPerMonth: 25_000_000_000,
+    rowsWrittenPerMonth: 50_000_000,
+    maxDbSizeBytes: 10 * 1024 * 1024 * 1024, // 10 GB ต่อฐานข้อมูล
+    accountStorageBytes: 5 * 1024 * 1024 * 1024, // 5 GB รวมในแพ็กเกจเริ่มต้น
+    maxDatabases: 50_000,
+    queriesPerInvocation: 1000,
+    timeTravelDays: 30,
+  },
+};
+
+const D1_TABLE_LABELS = {
+  users: 'ข้อมูลบุคลากร / ผู้ใช้งาน',
+  departments: 'แผนก / ฝ่าย / กลุ่มงาน',
+  roles: 'บทบาทและสิทธิ์ผู้ใช้งาน',
+  leave_types: 'ประเภทการลา',
+  employee_leave_quotas: 'โควตาวันลาประจำปี',
+  leave_requests: 'คำขอลาและประวัติการลา',
+  notifications: 'การแจ้งเตือนในระบบ',
+  announcements: 'ประกาศข่าวสาร',
+  pdpa_consents: 'ความยินยอม PDPA',
+  pdpa_audit_logs: 'บันทึกตรวจสอบ PDPA (Audit Logs)',
+  password_reset_otps: 'รหัส OTP รีเซ็ตรหัสผ่าน',
+  system_settings: 'การตั้งค่าระบบ (JSON/Layout/LINE)',
+  trash_bin: 'ถังขยะ (เก็บชั่วคราว 1 ปี)',
+  d1_usage_daily: 'สถิติการใช้งานฐานข้อมูล D1 รายวัน',
+};
+
+const D1_WRITE_SQL_REGEX = /^\s*(INSERT|UPDATE|DELETE|REPLACE|CREATE|ALTER|DROP|VACUUM|REINDEX)\b/i;
+
+const d1UsageBuffer = new Map();
+let d1UsageLastFlushMs = 0;
+let d1UsageHasEverFlushed = false;
+let d1UsageFlushPromise = null;
+let d1UsageTableReady = false;
+
+function getBangkokDateISO(date = new Date()) {
+  const thMs = date.getTime() + 7 * 60 * 60 * 1000;
+  return new Date(thMs).toISOString().slice(0, 10);
+}
+
+function shiftDateISO(isoDate, deltaDays) {
+  const [y, m, d] = String(isoDate).split('-').map(Number);
+  const dt = new Date(Date.UTC(y, (m || 1) - 1, (d || 1) + deltaDays));
+  return dt.toISOString().slice(0, 10);
+}
+
+function getMonthKeyFromISO(isoDate) {
+  return String(isoDate || '').slice(0, 7);
+}
+
+function formatShortThaiDateFromISO(isoDate) {
+  const m = String(isoDate || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return String(isoDate || '');
+  const d = parseInt(m[3], 10);
+  const mo = parseInt(m[2], 10) - 1;
+  const yBE = parseInt(m[1], 10) + 543;
+  return `${d} ${THAI_MONTHS_SHORT[mo] || m[2]} ${String(yBE).slice(-2)}`;
+}
+
+function formatMonthThaiLabel(monthKey) {
+  const m = String(monthKey || '').match(/^(\d{4})-(\d{2})$/);
+  if (!m) return String(monthKey || '');
+  const mo = parseInt(m[2], 10) - 1;
+  const yBE = parseInt(m[1], 10) + 543;
+  return `${THAI_MONTHS_SHORT[mo] || m[2]} ${yBE}`;
+}
+
+function getWeekMondayISO(isoDate) {
+  const [y, m, d] = String(isoDate).split('-').map(Number);
+  const dt = new Date(Date.UTC(y, (m || 1) - 1, d || 1));
+  const dayOfWeek = dt.getUTCDay(); // 0=Sun..6=Sat
+  const diffToMonday = dayOfWeek === 0 ? -6 : 1 - dayOfWeek;
+  dt.setUTCDate(dt.getUTCDate() + diffToMonday);
+  return dt.toISOString().slice(0, 10);
+}
+
+function formatWeekThaiRange(weekStartISO) {
+  const weekEndISO = shiftDateISO(weekStartISO, 6);
+  const s = formatShortThaiDateFromISO(weekStartISO);
+  const e = formatShortThaiDateFromISO(weekEndISO);
+  return `${s} – ${e}`;
+}
+
+async function ensureD1UsageTable(db) {
+  if (!db) return;
+  await db.prepare(`
+    CREATE TABLE IF NOT EXISTS d1_usage_daily (
+      usage_date TEXT PRIMARY KEY,
+      read_queries INTEGER NOT NULL DEFAULT 0,
+      write_queries INTEGER NOT NULL DEFAULT 0,
+      rows_read INTEGER NOT NULL DEFAULT 0,
+      rows_written INTEGER NOT NULL DEFAULT 0,
+      api_requests INTEGER NOT NULL DEFAULT 0,
+      total_duration_ms REAL NOT NULL DEFAULT 0,
+      db_size_bytes INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT DEFAULT (datetime('now', '+7 hours'))
+    )
+  `).run().catch(() => { });
+  d1UsageTableReady = true;
+}
+
+function getOrCreateUsageBucket(usageDate) {
+  let bucket = d1UsageBuffer.get(usageDate);
+  if (!bucket) {
+    bucket = {
+      readQueries: 0,
+      writeQueries: 0,
+      rowsRead: 0,
+      rowsWritten: 0,
+      apiRequests: 0,
+      totalDurationMs: 0,
+      dbSizeBytes: 0,
+    };
+    d1UsageBuffer.set(usageDate, bucket);
+  }
+  return bucket;
+}
+
+function recordD1UsageMetrics(delta = {}) {
+  const usageDate = delta.usageDate || getBangkokDateISO();
+  const bucket = getOrCreateUsageBucket(usageDate);
+  bucket.readQueries += Number(delta.readQueries || 0);
+  bucket.writeQueries += Number(delta.writeQueries || 0);
+  bucket.rowsRead += Number(delta.rowsRead || 0);
+  bucket.rowsWritten += Number(delta.rowsWritten || 0);
+  bucket.apiRequests += Number(delta.apiRequests || 0);
+  bucket.totalDurationMs += Number(delta.totalDurationMs || 0);
+  const size = Number(delta.dbSizeBytes || 0);
+  if (size > 0) {
+    bucket.dbSizeBytes = size;
+  }
+}
+
+function shouldFlushD1Usage(force = false) {
+  if (d1UsageBuffer.size === 0) return false;
+  if (force || !d1UsageHasEverFlushed) return true;
+  if (Date.now() - d1UsageLastFlushMs >= 10_000) return true;
+  let totalWrites = 0;
+  let totalQueries = 0;
+  for (const b of d1UsageBuffer.values()) {
+    totalWrites += b.writeQueries;
+    totalQueries += b.readQueries + b.writeQueries;
+  }
+  return totalWrites >= 5 || totalQueries >= 15;
+}
+
+async function flushD1UsageBuffer(rawDb, { force = false } = {}) {
+  if (!rawDb || !shouldFlushD1Usage(force)) return;
+  if (d1UsageFlushPromise) {
+    await d1UsageFlushPromise.catch(() => { });
+    if (!shouldFlushD1Usage(force)) return;
+  }
+
+  const snapshot = [];
+  for (const [usageDate, bucket] of d1UsageBuffer.entries()) {
+    if (
+      bucket.readQueries === 0 &&
+      bucket.writeQueries === 0 &&
+      bucket.rowsRead === 0 &&
+      bucket.rowsWritten === 0 &&
+      bucket.apiRequests === 0 &&
+      bucket.dbSizeBytes === 0
+    ) {
+      d1UsageBuffer.delete(usageDate);
+      continue;
+    }
+    snapshot.push([usageDate, { ...bucket }]);
+    d1UsageBuffer.delete(usageDate);
+  }
+  if (snapshot.length === 0) return;
+
+  const task = (async () => {
+    try {
+      if (!d1UsageTableReady) {
+        await ensureD1UsageTable(rawDb);
+      }
+      const stmts = snapshot.map(([usageDate, b]) =>
+        rawDb.prepare(`
+          INSERT INTO d1_usage_daily (
+            usage_date, read_queries, write_queries, rows_read, rows_written,
+            api_requests, total_duration_ms, db_size_bytes, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now', '+7 hours'))
+          ON CONFLICT(usage_date) DO UPDATE SET
+            read_queries = d1_usage_daily.read_queries + excluded.read_queries,
+            write_queries = d1_usage_daily.write_queries + excluded.write_queries,
+            rows_read = d1_usage_daily.rows_read + excluded.rows_read,
+            rows_written = d1_usage_daily.rows_written + excluded.rows_written,
+            api_requests = d1_usage_daily.api_requests + excluded.api_requests,
+            total_duration_ms = d1_usage_daily.total_duration_ms + excluded.total_duration_ms,
+            db_size_bytes = CASE
+              WHEN excluded.db_size_bytes > 0 THEN excluded.db_size_bytes
+              ELSE d1_usage_daily.db_size_bytes
+            END,
+            updated_at = datetime('now', '+7 hours')
+        `).bind(
+          usageDate,
+          Math.max(0, Math.round(b.readQueries)),
+          Math.max(0, Math.round(b.writeQueries)),
+          Math.max(0, Math.round(b.rowsRead)),
+          Math.max(0, Math.round(b.rowsWritten)),
+          Math.max(0, Math.round(b.apiRequests)),
+          Math.max(0, Number(b.totalDurationMs.toFixed(2))),
+          Math.max(0, Math.round(b.dbSizeBytes))
+        )
+      );
+      if (stmts.length === 1) {
+        await stmts[0].run();
+      } else {
+        await rawDb.batch(stmts);
+      }
+      d1UsageLastFlushMs = Date.now();
+      d1UsageHasEverFlushed = true;
+    } catch (err) {
+      // หาก flush ล้มเหลว (เช่น ตารางยังไม่พร้อม) ให้คืนค่ากลับเข้า buffer
+      for (const [usageDate, b] of snapshot) {
+        recordD1UsageMetrics({ usageDate, ...b });
+      }
+      console.warn('[D1 Usage Flush Warning]:', err?.message || err);
+    } finally {
+      d1UsageFlushPromise = null;
+    }
+  })();
+
+  d1UsageFlushPromise = task;
+  await task;
+}
+
+function recordStatementMeta(isWrite, meta, fallbackRows = 0) {
+  const rowsRead = Number(meta?.rows_read);
+  const rowsWritten = Number(meta?.rows_written);
+  const sizeAfter = Number(meta?.size_after || 0);
+  const duration = Number(meta?.duration || meta?.timings?.sql_duration_ms || 0);
+  recordD1UsageMetrics({
+    readQueries: isWrite ? 0 : 1,
+    writeQueries: isWrite ? 1 : 0,
+    rowsRead: Number.isFinite(rowsRead) ? rowsRead : (isWrite ? 0 : fallbackRows),
+    rowsWritten: Number.isFinite(rowsWritten) ? rowsWritten : (isWrite ? Number(meta?.changes || 0) : 0),
+    totalDurationMs: Number.isFinite(duration) ? duration : 0,
+    dbSizeBytes: sizeAfter > 0 ? sizeAfter : 0,
+  });
+}
+
+function wrapPreparedStatement(rawStmt, sql) {
+  const isWrite = D1_WRITE_SQL_REGEX.test(String(sql || ''));
+  return {
+    _rawStmt: rawStmt,
+    _isWrite: isWrite,
+    bind(...args) {
+      const bound = rawStmt.bind(...args);
+      return wrapPreparedStatement(bound, sql);
+    },
+    async all() {
+      const res = await rawStmt.all();
+      recordStatementMeta(isWrite, res?.meta, Array.isArray(res?.results) ? res.results.length : 0);
+      return res;
+    },
+    async run() {
+      const res = await rawStmt.run();
+      recordStatementMeta(isWrite, res?.meta, 0);
+      return res;
+    },
+    async first(colName) {
+      const res = colName !== undefined ? await rawStmt.first(colName) : await rawStmt.first();
+      // คงการเรียก .first() ตรงๆ เพื่อไม่เพิ่มจำนวน rows_read เกินจำเป็น
+      const hasRow = res !== null && res !== undefined;
+      recordD1UsageMetrics({
+        readQueries: isWrite ? 0 : 1,
+        writeQueries: isWrite ? 1 : 0,
+        rowsRead: !isWrite && hasRow ? 1 : 0,
+        rowsWritten: isWrite && hasRow ? 1 : 0,
+      });
+      return res;
+    },
+    async raw(options) {
+      const res = options !== undefined ? await rawStmt.raw(options) : await rawStmt.raw();
+      const rowCount = Array.isArray(res) ? res.length : 0;
+      recordD1UsageMetrics({
+        readQueries: isWrite ? 0 : 1,
+        writeQueries: isWrite ? 1 : 0,
+        rowsRead: isWrite ? 0 : rowCount,
+      });
+      return res;
+    },
+  };
+}
+
+function wrapDbWithUsageTracker(rawDb) {
+  if (!rawDb) return rawDb;
+  return {
+    prepare(sql) {
+      return wrapPreparedStatement(rawDb.prepare(sql), sql);
+    },
+    async batch(stmts) {
+      const arr = Array.isArray(stmts) ? stmts : [];
+      const rawStmts = arr.map((s) => (s && s._rawStmt ? s._rawStmt : s));
+      const results = await rawDb.batch(rawStmts);
+      if (Array.isArray(results)) {
+        results.forEach((res, idx) => {
+          const isWrite = Boolean(arr[idx]?._isWrite);
+          recordStatementMeta(isWrite, res?.meta, Array.isArray(res?.results) ? res.results.length : 0);
+        });
+      }
+      return results;
+    },
+    async exec(sql) {
+      const res = await rawDb.exec(sql);
+      recordD1UsageMetrics({ writeQueries: 1 });
+      return res;
+    },
+    dump() {
+      return rawDb.dump();
+    },
+    withSession(constraintOrBookmark) {
+      return rawDb.withSession ? rawDb.withSession(constraintOrBookmark) : rawDb;
+    },
+  };
+}
+
+function maskToken(token) {
+  const s = String(token || '').trim();
+  if (!s) return '';
+  if (s.length <= 8) return '••••••••';
+  return `${s.slice(0, 4)}••••${s.slice(-4)}`;
+}
+
+async function loadD1AnalyticsConfig(env, rawDb) {
+  const defaults = {
+    plan: 'free',
+    accountId: String(env?.CF_ACCOUNT_ID || '').trim(),
+    databaseId: String(env?.CF_D1_DATABASE_ID || '').trim(),
+    apiToken: String(env?.CF_API_TOKEN || '').trim(),
+  };
+  try {
+    const row = await rawDb.prepare(
+      'SELECT setting_value FROM system_settings WHERE setting_key = ?'
+    ).bind(D1_ANALYTICS_CONFIG_KEY).first().catch(() => null);
+    if (row?.setting_value) {
+      const parsed = JSON.parse(row.setting_value);
+      return {
+        plan: parsed.plan === 'paid' ? 'paid' : 'free',
+        accountId: String(parsed.accountId || defaults.accountId || '').trim(),
+        databaseId: String(parsed.databaseId || defaults.databaseId || '').trim(),
+        apiToken: String(parsed.apiToken || defaults.apiToken || '').trim(),
+      };
+    }
+  } catch { }
+  return defaults;
+}
+
+async function saveD1AnalyticsConfig(rawDb, config) {
+  await rawDb.prepare(
+    "INSERT INTO system_settings (setting_key, setting_value, updated_at) VALUES (?, ?, datetime('now', '+7 hours')) ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value, updated_at = excluded.updated_at"
+  ).bind(D1_ANALYTICS_CONFIG_KEY, JSON.stringify({
+    plan: config.plan === 'paid' ? 'paid' : 'free',
+    accountId: String(config.accountId || '').trim(),
+    databaseId: String(config.databaseId || '').trim(),
+    apiToken: String(config.apiToken || '').trim(),
+  })).run();
+}
+
+async function fetchCloudflareD1GraphQL({ accountId, databaseId, apiToken, startDate, endDate }) {
+  const todayISO = getBangkokDateISO();
+  const minAllowedStart = shiftDateISO(todayISO, -30); // Cloudflare D1 Analytics เก็บข้อมูลย้อนหลังสูงสุด ~31 วัน
+  const effectiveStart = startDate < minAllowedStart ? minAllowedStart : startDate;
+
+  const filterObj = {
+    date_geq: effectiveStart,
+    date_leq: endDate,
+  };
+  if (databaseId) {
+    filterObj.databaseId = databaseId;
+  }
+
+  const query = `
+    query D1UsageMetrics($accountTag: String!, $filter: AccountD1AnalyticsAdaptiveGroupsFilter_InputObject!, $storageFilter: AccountD1StorageAdaptiveGroupsFilter_InputObject!) {
+      viewer {
+        accounts(filter: { accountTag: $accountTag }) {
+          d1AnalyticsAdaptiveGroups(
+            limit: 1000
+            filter: $filter
+            orderBy: [date_ASC]
+          ) {
+            dimensions {
+              date
+            }
+            sum {
+              readQueries
+              writeQueries
+              rowsRead
+              rowsWritten
+              queryBatchTimeMs
+            }
+          }
+          d1StorageAdaptiveGroups(
+            limit: 1000
+            filter: $storageFilter
+            orderBy: [date_ASC]
+          ) {
+            dimensions {
+              date
+            }
+            max {
+              databaseSizeBytes
+            }
+          }
+        }
+      }
+    }
+  `;
+
+  const response = await fetch('https://api.cloudflare.com/client/v4/graphql', {
+    method: 'POST',
+    headers: {
+      'Authorization': `Bearer ${apiToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      query,
+      variables: {
+        accountTag: accountId,
+        filter: filterObj,
+        storageFilter: filterObj,
+      },
+    }),
+  });
+
+  if (!response.ok) {
+    throw new Error(`Cloudflare API ตอบกลับ HTTP ${response.status}`);
+  }
+  const payload = await response.json();
+  if (Array.isArray(payload?.errors) && payload.errors.length > 0) {
+    throw new Error(payload.errors[0]?.message || 'Cloudflare GraphQL query error');
+  }
+
+  const accountNode = payload?.data?.viewer?.accounts?.[0];
+  if (!accountNode) {
+    throw new Error('ไม่พบข้อมูลบัญชี Cloudflare ตาม Account ID ที่ระบุ');
+  }
+
+  const dailyMap = new Map();
+  for (const row of (accountNode.d1AnalyticsAdaptiveGroups || [])) {
+    const dateKey = row?.dimensions?.date;
+    if (!dateKey) continue;
+    const prev = dailyMap.get(dateKey) || {
+      date: dateKey,
+      readQueries: 0,
+      writeQueries: 0,
+      rowsRead: 0,
+      rowsWritten: 0,
+      apiRequests: 0,
+      totalDurationMs: 0,
+      dbSizeBytes: 0,
+      fromCloudflare: true,
+    };
+    prev.readQueries += Number(row?.sum?.readQueries || 0);
+    prev.writeQueries += Number(row?.sum?.writeQueries || 0);
+    prev.rowsRead += Number(row?.sum?.rowsRead || 0);
+    prev.rowsWritten += Number(row?.sum?.rowsWritten || 0);
+    prev.totalDurationMs += Number(row?.sum?.queryBatchTimeMs || 0);
+    prev.fromCloudflare = true;
+    dailyMap.set(dateKey, prev);
+  }
+
+  let latestStorageBytes = 0;
+  for (const row of (accountNode.d1StorageAdaptiveGroups || [])) {
+    const dateKey = row?.dimensions?.date;
+    const size = Number(row?.max?.databaseSizeBytes || 0);
+    if (size > latestStorageBytes) latestStorageBytes = size;
+    if (!dateKey) continue;
+    const prev = dailyMap.get(dateKey) || {
+      date: dateKey,
+      readQueries: 0,
+      writeQueries: 0,
+      rowsRead: 0,
+      rowsWritten: 0,
+      apiRequests: 0,
+      totalDurationMs: 0,
+      dbSizeBytes: 0,
+      fromCloudflare: true,
+    };
+    prev.dbSizeBytes = Math.max(prev.dbSizeBytes, size);
+    dailyMap.set(dateKey, prev);
+  }
+
+  return { dailyMap, latestStorageBytes, rangeStart: effectiveStart, rangeEnd: endDate };
+}
+
+async function inspectD1StorageAndTables(rawDb) {
+  let dbSizeBytes = 0;
+  try {
+    const probe = await rawDb.prepare('SELECT 1 as ok').all();
+    dbSizeBytes = Number(probe?.meta?.size_after || 0);
+  } catch { }
+
+  let tableNames = [];
+  try {
+    const tblRes = await rawDb.prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' ORDER BY name ASC"
+    ).all();
+    tableNames = (tblRes?.results || [])
+      .map((r) => String(r?.name || '').trim())
+      .filter((name) => /^[A-Za-z0-9_]+$/.test(name));
+    if (!dbSizeBytes) {
+      dbSizeBytes = Number(tblRes?.meta?.size_after || 0);
+    }
+  } catch { }
+
+  const tables = [];
+  let totalRows = 0;
+  if (tableNames.length > 0) {
+    try {
+      const countStmts = tableNames.map((name) => rawDb.prepare(`SELECT COUNT(*) AS cnt FROM "${name}"`));
+      const batchRes = await rawDb.batch(countStmts);
+      batchRes.forEach((res, idx) => {
+        const name = tableNames[idx];
+        const rowCount = Number(res?.results?.[0]?.cnt || 0);
+        const sizeAfter = Number(res?.meta?.size_after || 0);
+        if (sizeAfter > dbSizeBytes) dbSizeBytes = sizeAfter;
+        totalRows += rowCount;
+        tables.push({
+          name,
+          label: D1_TABLE_LABELS[name] || name,
+          rows: rowCount,
+        });
+      });
+    } catch { }
+  }
+
+  tables.sort((a, b) => b.rows - a.rows);
+  const formattedTables = tables.map((t) => ({
+    ...t,
+    sharePct: totalRows > 0 ? Number(((t.rows / totalRows) * 100).toFixed(1)) : 0,
+  }));
+
+  return { dbSizeBytes, totalTables: formattedTables.length, totalRows, tables: formattedTables };
+}
+
+async function buildD1UsageReport({ env, rawDb, period = 'daily', source = 'auto', days = 30 }) {
+  await ensureD1UsageTable(rawDb);
+  await flushD1UsageBuffer(rawDb, { force: true });
+
+  const config = await loadD1AnalyticsConfig(env, rawDb);
+  const limits = D1_PLAN_LIMITS[config.plan] || D1_PLAN_LIMITS.free;
+  const todayISO = getBangkokDateISO();
+  const currentMonthKey = getMonthKeyFromISO(todayISO);
+  const lookbackStart = shiftDateISO(todayISO, -365);
+
+  const storageInfo = await inspectD1StorageAndTables(rawDb);
+
+  // ดึงข้อมูลจากตารางติดตามภายใน (d1_usage_daily)
+  const localDailyMap = new Map();
+  let trackingSince = null;
+  try {
+    const localRows = await rawDb.prepare(`
+      SELECT usage_date, read_queries, write_queries, rows_read, rows_written,
+             api_requests, total_duration_ms, db_size_bytes, updated_at
+      FROM d1_usage_daily
+      WHERE usage_date >= ?
+      ORDER BY usage_date ASC
+    `).bind(lookbackStart).all();
+    for (const r of (localRows?.results || [])) {
+      const dateKey = String(r.usage_date || '').trim();
+      if (!dateKey) continue;
+      if (!trackingSince || dateKey < trackingSince) trackingSince = dateKey;
+      localDailyMap.set(dateKey, {
+        date: dateKey,
+        readQueries: Number(r.read_queries || 0),
+        writeQueries: Number(r.write_queries || 0),
+        rowsRead: Number(r.rows_read || 0),
+        rowsWritten: Number(r.rows_written || 0),
+        apiRequests: Number(r.api_requests || 0),
+        totalDurationMs: Number(r.total_duration_ms || 0),
+        dbSizeBytes: Number(r.db_size_bytes || 0),
+        fromCloudflare: false,
+      });
+    }
+  } catch { }
+
+  // ดึงจาก Cloudflare GraphQL Analytics API หากตั้งค่าไว้
+  const isCfConfigured = Boolean(config.accountId && config.apiToken);
+  let dataSource = 'local';
+  let cloudflareError = null;
+  let cfDailyMap = null;
+  let cfLatestStorageBytes = 0;
+
+  if (isCfConfigured && source !== 'local') {
+    try {
+      const cfRes = await fetchCloudflareD1GraphQL({
+        accountId: config.accountId,
+        databaseId: config.databaseId,
+        apiToken: config.apiToken,
+        startDate: shiftDateISO(todayISO, -30),
+        endDate: todayISO,
+      });
+      cfDailyMap = cfRes.dailyMap;
+      cfLatestStorageBytes = cfRes.latestStorageBytes;
+      dataSource = 'cloudflare';
+    } catch (err) {
+      cloudflareError = err?.message || 'ไม่สามารถเชื่อมต่อ Cloudflare Analytics API ได้';
+      dataSource = 'local';
+    }
+  }
+
+  // ผสานข้อมูลรายวัน (หากมี Cloudflare Analytics ให้ใช้เป็นหลักในกรอบ 31 วันล่าสุด และคง local tracker สำหรับเดือนก่อนหน้า)
+  const mergedMap = new Map(localDailyMap);
+  if (cfDailyMap && dataSource === 'cloudflare') {
+    for (const [dateKey, cfEntry] of cfDailyMap.entries()) {
+      const localEntry = localDailyMap.get(dateKey);
+      mergedMap.set(dateKey, {
+        ...cfEntry,
+        apiRequests: localEntry?.apiRequests || 0,
+        dbSizeBytes: cfEntry.dbSizeBytes || localEntry?.dbSizeBytes || 0,
+      });
+    }
+  }
+
+  const effectiveDbSizeBytes = storageInfo.dbSizeBytes || cfLatestStorageBytes || (mergedMap.get(todayISO)?.dbSizeBytes || 0);
+
+  // ยอดวันนี้
+  const todayRaw = mergedMap.get(todayISO) || {
+    date: todayISO,
+    readQueries: 0,
+    writeQueries: 0,
+    rowsRead: 0,
+    rowsWritten: 0,
+    apiRequests: 0,
+    totalDurationMs: 0,
+    dbSizeBytes: effectiveDbSizeBytes,
+  };
+  const todayMetrics = {
+    ...todayRaw,
+    dbSizeBytes: effectiveDbSizeBytes,
+    avgDurationMs: (todayRaw.readQueries + todayRaw.writeQueries) > 0
+      ? Number((todayRaw.totalDurationMs / (todayRaw.readQueries + todayRaw.writeQueries)).toFixed(2))
+      : 0,
+  };
+
+  // ยอดเดือนปัจจุบัน
+  const thisMonthTotals = {
+    month: currentMonthKey,
+    label: formatMonthThaiLabel(currentMonthKey),
+    readQueries: 0,
+    writeQueries: 0,
+    rowsRead: 0,
+    rowsWritten: 0,
+    apiRequests: 0,
+    totalDurationMs: 0,
+  };
+  for (const [dateKey, entry] of mergedMap.entries()) {
+    if (getMonthKeyFromISO(dateKey) === currentMonthKey) {
+      thisMonthTotals.readQueries += entry.readQueries;
+      thisMonthTotals.writeQueries += entry.writeQueries;
+      thisMonthTotals.rowsRead += entry.rowsRead;
+      thisMonthTotals.rowsWritten += entry.rowsWritten;
+      thisMonthTotals.apiRequests += entry.apiRequests;
+      thisMonthTotals.totalDurationMs += entry.totalDurationMs;
+    }
+  }
+
+  // สร้าง series ตาม period
+  const normalizedPeriod = period === 'weekly' || period === 'monthly' ? period : 'daily';
+  const clampedDays = Math.min(30, Math.max(7, Number(days) || 30));
+  const series = [];
+
+  if (normalizedPeriod === 'daily') {
+    for (let i = clampedDays - 1; i >= 0; i--) {
+      const dateKey = shiftDateISO(todayISO, -i);
+      const entry = mergedMap.get(dateKey);
+      const isToday = dateKey === todayISO;
+      const readQ = entry?.readQueries || 0;
+      const writeQ = entry?.writeQueries || 0;
+      const rowsRead = entry?.rowsRead || 0;
+      const rowsWritten = entry?.rowsWritten || 0;
+      const apiReq = entry?.apiRequests || 0;
+      const dur = entry?.totalDurationMs || 0;
+      const dbBytes = entry?.dbSizeBytes || (isToday ? effectiveDbSizeBytes : 0);
+      series.push({
+        key: dateKey,
+        label: formatShortThaiDateFromISO(dateKey),
+        shortLabel: `${parseInt(dateKey.slice(8, 10), 10)}/${parseInt(dateKey.slice(5, 7), 10)}`,
+        daysCount: 1,
+        readQueries: readQ,
+        writeQueries: writeQ,
+        rowsRead,
+        rowsWritten,
+        apiRequests: apiReq,
+        avgDurationMs: (readQ + writeQ) > 0 ? Number((dur / (readQ + writeQ)).toFixed(2)) : 0,
+        dbSizeBytes: dbBytes,
+        readLimit: limits.rowsReadPerDay || (limits.rowsReadPerMonth ? Math.round(limits.rowsReadPerMonth / 30) : null),
+        writeLimit: limits.rowsWrittenPerDay || (limits.rowsWrittenPerMonth ? Math.round(limits.rowsWrittenPerMonth / 30) : null),
+        source: entry?.fromCloudflare ? 'cloudflare' : 'local',
+        isCurrent: isToday,
+      });
+    }
+  } else if (normalizedPeriod === 'weekly') {
+    const currentWeekStart = getWeekMondayISO(todayISO);
+    const weekBuckets = new Map();
+    for (let w = 11; w >= 0; w--) {
+      const wkStart = shiftDateISO(currentWeekStart, -w * 7);
+      weekBuckets.set(wkStart, {
+        key: wkStart,
+        label: formatWeekThaiRange(wkStart),
+        shortLabel: `${parseInt(wkStart.slice(8, 10), 10)}/${parseInt(wkStart.slice(5, 7), 10)}`,
+        daysCount: 7,
+        readQueries: 0,
+        writeQueries: 0,
+        rowsRead: 0,
+        rowsWritten: 0,
+        apiRequests: 0,
+        totalDurationMs: 0,
+        dbSizeBytes: 0,
+        hasCloudflare: false,
+        isCurrent: wkStart === currentWeekStart,
+      });
+    }
+    for (const [dateKey, entry] of mergedMap.entries()) {
+      const wkStart = getWeekMondayISO(dateKey);
+      const b = weekBuckets.get(wkStart);
+      if (!b) continue;
+      b.readQueries += entry.readQueries;
+      b.writeQueries += entry.writeQueries;
+      b.rowsRead += entry.rowsRead;
+      b.rowsWritten += entry.rowsWritten;
+      b.apiRequests += entry.apiRequests;
+      b.totalDurationMs += entry.totalDurationMs;
+      if (entry.dbSizeBytes > b.dbSizeBytes) b.dbSizeBytes = entry.dbSizeBytes;
+      if (entry.fromCloudflare) b.hasCloudflare = true;
+    }
+    for (const b of weekBuckets.values()) {
+      const totalQ = b.readQueries + b.writeQueries;
+      series.push({
+        key: b.key,
+        label: b.label,
+        shortLabel: b.shortLabel,
+        daysCount: b.daysCount,
+        readQueries: b.readQueries,
+        writeQueries: b.writeQueries,
+        rowsRead: b.rowsRead,
+        rowsWritten: b.rowsWritten,
+        apiRequests: b.apiRequests,
+        avgDurationMs: totalQ > 0 ? Number((b.totalDurationMs / totalQ).toFixed(2)) : 0,
+        dbSizeBytes: b.isCurrent ? Math.max(b.dbSizeBytes, effectiveDbSizeBytes) : b.dbSizeBytes,
+        readLimit: limits.rowsReadPerDay ? limits.rowsReadPerDay * 7 : (limits.rowsReadPerMonth ? Math.round((limits.rowsReadPerMonth / 30) * 7) : null),
+        writeLimit: limits.rowsWrittenPerDay ? limits.rowsWrittenPerDay * 7 : (limits.rowsWrittenPerMonth ? Math.round((limits.rowsWrittenPerMonth / 30) * 7) : null),
+        source: b.hasCloudflare ? 'cloudflare' : 'local',
+        isCurrent: b.isCurrent,
+      });
+    }
+  } else {
+    // monthly (12 เดือนล่าสุด)
+    const [curY, curM] = todayISO.split('-').map(Number);
+    const monthBuckets = new Map();
+    for (let i = 11; i >= 0; i--) {
+      const dt = new Date(Date.UTC(curY, curM - 1 - i, 1));
+      const mKey = dt.toISOString().slice(0, 7);
+      const daysInMonth = new Date(Date.UTC(dt.getUTCFullYear(), dt.getUTCMonth() + 1, 0)).getUTCDate();
+      monthBuckets.set(mKey, {
+        key: mKey,
+        label: formatMonthThaiLabel(mKey),
+        shortLabel: THAI_MONTHS_SHORT[dt.getUTCMonth()] || mKey.slice(5, 7),
+        daysCount: daysInMonth,
+        readQueries: 0,
+        writeQueries: 0,
+        rowsRead: 0,
+        rowsWritten: 0,
+        apiRequests: 0,
+        totalDurationMs: 0,
+        dbSizeBytes: 0,
+        hasCloudflare: false,
+        isCurrent: mKey === currentMonthKey,
+      });
+    }
+    for (const [dateKey, entry] of mergedMap.entries()) {
+      const mKey = getMonthKeyFromISO(dateKey);
+      const b = monthBuckets.get(mKey);
+      if (!b) continue;
+      b.readQueries += entry.readQueries;
+      b.writeQueries += entry.writeQueries;
+      b.rowsRead += entry.rowsRead;
+      b.rowsWritten += entry.rowsWritten;
+      b.apiRequests += entry.apiRequests;
+      b.totalDurationMs += entry.totalDurationMs;
+      if (entry.dbSizeBytes > b.dbSizeBytes) b.dbSizeBytes = entry.dbSizeBytes;
+      if (entry.fromCloudflare) b.hasCloudflare = true;
+    }
+    for (const b of monthBuckets.values()) {
+      const totalQ = b.readQueries + b.writeQueries;
+      series.push({
+        key: b.key,
+        label: b.label,
+        shortLabel: b.shortLabel,
+        daysCount: b.daysCount,
+        readQueries: b.readQueries,
+        writeQueries: b.writeQueries,
+        rowsRead: b.rowsRead,
+        rowsWritten: b.rowsWritten,
+        apiRequests: b.apiRequests,
+        avgDurationMs: totalQ > 0 ? Number((b.totalDurationMs / totalQ).toFixed(2)) : 0,
+        dbSizeBytes: b.isCurrent ? Math.max(b.dbSizeBytes, effectiveDbSizeBytes) : b.dbSizeBytes,
+        readLimit: limits.rowsReadPerMonth || (limits.rowsReadPerDay ? limits.rowsReadPerDay * b.daysCount : null),
+        writeLimit: limits.rowsWrittenPerMonth || (limits.rowsWrittenPerDay ? limits.rowsWrittenPerDay * b.daysCount : null),
+        source: b.hasCloudflare ? 'cloudflare' : 'local',
+        isCurrent: b.isCurrent,
+      });
+    }
+  }
+
+  // สรุปผลรวมสำหรับช่วงที่เลือก
+  const periodSummary = series.reduce((acc, item) => {
+    acc.totalRowsRead += item.rowsRead;
+    acc.totalRowsWritten += item.rowsWritten;
+    acc.totalReadQueries += item.readQueries;
+    acc.totalWriteQueries += item.writeQueries;
+    acc.totalApiRequests += item.apiRequests;
+    if (item.rowsRead > acc.peakRowsRead) {
+      acc.peakRowsRead = item.rowsRead;
+      acc.peakRowsReadLabel = item.label;
+    }
+    if (item.rowsWritten > acc.peakRowsWritten) {
+      acc.peakRowsWritten = item.rowsWritten;
+      acc.peakRowsWrittenLabel = item.label;
+    }
+    return acc;
+  }, {
+    totalRowsRead: 0,
+    totalRowsWritten: 0,
+    totalReadQueries: 0,
+    totalWriteQueries: 0,
+    totalApiRequests: 0,
+    peakRowsRead: 0,
+    peakRowsReadLabel: '-',
+    peakRowsWritten: 0,
+    peakRowsWrittenLabel: '-',
+  });
+  const totalSlots = Math.max(1, series.length);
+  periodSummary.avgRowsRead = Math.round(periodSummary.totalRowsRead / totalSlots);
+  periodSummary.avgRowsWritten = Math.round(periodSummary.totalRowsWritten / totalSlots);
+
+  return {
+    success: true,
+    generatedAt: new Date().toISOString(),
+    todayDate: todayISO,
+    period: normalizedPeriod,
+    days: clampedDays,
+    dataSource,
+    isCloudflareConfigured: isCfConfigured,
+    cloudflareError,
+    trackingSince,
+    plan: config.plan,
+    limits,
+    allPlans: D1_PLAN_LIMITS,
+    today: todayMetrics,
+    thisMonth: thisMonthTotals,
+    storage: {
+      dbSizeBytes: effectiveDbSizeBytes,
+      maxDbSizeBytes: limits.maxDbSizeBytes,
+      accountStorageBytes: limits.accountStorageBytes,
+      remainingDbBytes: Math.max(0, limits.maxDbSizeBytes - effectiveDbSizeBytes),
+      usagePct: limits.maxDbSizeBytes > 0
+        ? Number(((effectiveDbSizeBytes / limits.maxDbSizeBytes) * 100).toFixed(4))
+        : 0,
+      totalTables: storageInfo.totalTables,
+      totalRows: storageInfo.totalRows,
+    },
+    tables: storageInfo.tables,
+    periodSummary,
+    series,
+    config: {
+      plan: config.plan,
+      accountId: config.accountId,
+      databaseId: config.databaseId,
+      hasApiToken: Boolean(config.apiToken),
+      maskedApiToken: maskToken(config.apiToken),
+    },
+  };
+}
+
 // Export สำหรับ Cloudflare Workers (Worker Fetch Event + Daily Cron Trigger)
 export default {
   async fetch(request, env, ctx) {
@@ -2703,19 +3605,21 @@ export default {
   },
   async scheduled(event, env, ctx) {
     if (!env.DB) return;
+    const rawDb = env.DB;
+    const trackedEnv = { ...env, DB: wrapDbWithUsageTracker(rawDb) };
     if (!isDbInitialized) {
-      await autoMigrateDatabase(env.DB).catch(() => { });
-      await seedMasterData(env.DB).catch(() => { });
+      await autoMigrateDatabase(rawDb).catch(() => { });
+      await seedMasterData(rawDb).catch(() => { });
       isDbInitialized = true;
     }
     const task = Promise.allSettled([
-      dispatchDailyLineSummary(env, { isCron: true }).catch((err) => {
+      dispatchDailyLineSummary(trackedEnv, { isCron: true }).catch((err) => {
         console.error('[LINE OA Cron Error]:', err?.message || err);
       }),
-      purgeExpiredTrash(env.DB).catch((err) => {
+      purgeExpiredTrash(trackedEnv.DB).catch((err) => {
         console.error('[Trash Cron Error]:', err?.message || err);
       }),
-    ]);
+    ]).finally(() => flushD1UsageBuffer(rawDb, { force: true }));
     if (ctx && typeof ctx.waitUntil === 'function') {
       ctx.waitUntil(task);
     } else {
@@ -2725,7 +3629,7 @@ export default {
 };
 
 export async function onRequest(context) {
-  const { request, env } = context;
+  let { request, env } = context;
   const url = new URL(request.url);
   // ตัด /api ออก และตัด trailing slash เพื่อป้องกัน route mismatch
   const rawPath = url.pathname.replace(/^\/api/, '');
@@ -2779,11 +3683,18 @@ export async function onRequest(context) {
     );
   }
 
+  const rawDb = env.DB;
+  const shouldTrackD1Usage = !path.startsWith('/admin/d1-usage');
+  if (shouldTrackD1Usage) {
+    env = { ...env, DB: wrapDbWithUsageTracker(rawDb) };
+    recordD1UsageMetrics({ apiRequests: 1 });
+  }
+
   // 1. ตรวจสอบและทำ Auto-Migration โครงสร้างตารางใน Cloudflare D1 (รันครั้งแรกเพียงครั้งเดียวต่อ Worker Instance เพื่อประหยัดโควตาการเขียน D1 100%)
   if (!isDbInitialized) {
     try {
-      await autoMigrateDatabase(env.DB);
-      await seedMasterData(env.DB);
+      await autoMigrateDatabase(rawDb);
+      await seedMasterData(rawDb);
       isDbInitialized = true;
     } catch (initErr) {
       console.log('[D1 Auto-Migration Note]:', initErr.message);
@@ -2836,7 +3747,9 @@ export async function onRequest(context) {
       path === '/line/daily-summary-preview' ||
       path === '/line/send-daily-summary' ||
       path === '/trash' ||
-      path.startsWith('/trash/');
+      path.startsWith('/trash/') ||
+      path === '/admin/d1-usage' ||
+      path.startsWith('/admin/d1-usage/');
 
     if (isAdminOnlyRoute && (!authUser || !authUser.isAdmin)) {
       return jsonResponse({ success: false, message: 'ไม่มีสิทธิ์เข้าถึงส่วนนี้ (เฉพาะผู้ดูแลระบบ)' }, 403);
@@ -6971,10 +7884,83 @@ export async function onRequest(context) {
       return jsonResponse({ success: true, message: 'ล้างข้อมูลในถังขยะถาวรเรียบร้อยแล้ว' });
     }
 
+    // -------------------------------------------------------------
+    // 10. ระบบติดตามการใช้งานฐานข้อมูล Cloudflare D1 (Admin Only)
+    // -------------------------------------------------------------
+    if (path === '/admin/d1-usage' && method === 'GET') {
+      const period = url.searchParams.get('period') || 'daily';
+      const source = url.searchParams.get('source') || 'auto';
+      const days = url.searchParams.get('days') || '30';
+      const report = await buildD1UsageReport({
+        env,
+        rawDb,
+        period,
+        source,
+        days,
+      });
+      return jsonResponse(report);
+    }
+
+    if (path === '/admin/d1-usage/config' && method === 'POST') {
+      const body = await request.json().catch(() => ({}));
+      const current = await loadD1AnalyticsConfig(env, rawDb);
+      const nextConfig = {
+        plan: body.plan === 'paid' ? 'paid' : (body.plan === 'free' ? 'free' : current.plan),
+        accountId: body.accountId !== undefined ? String(body.accountId || '').trim() : current.accountId,
+        databaseId: body.databaseId !== undefined ? String(body.databaseId || '').trim() : current.databaseId,
+        apiToken: body.clearApiToken
+          ? ''
+          : (typeof body.apiToken === 'string' && body.apiToken.trim() !== ''
+            ? body.apiToken.trim()
+            : current.apiToken),
+      };
+
+      await saveD1AnalyticsConfig(rawDb, nextConfig);
+
+      let testResult = null;
+      if (body.testConnection && nextConfig.accountId && nextConfig.apiToken) {
+        try {
+          const todayISO = getBangkokDateISO();
+          await fetchCloudflareD1GraphQL({
+            accountId: nextConfig.accountId,
+            databaseId: nextConfig.databaseId,
+            apiToken: nextConfig.apiToken,
+            startDate: shiftDateISO(todayISO, -6),
+            endDate: todayISO,
+          });
+          testResult = { success: true, message: 'เชื่อมต่อ Cloudflare GraphQL Analytics API สำเร็จ' };
+        } catch (testErr) {
+          testResult = { success: false, message: testErr?.message || 'เชื่อมต่อไม่สำเร็จ' };
+        }
+      }
+
+      return jsonResponse({
+        success: true,
+        message: 'บันทึกการตั้งค่า Cloudflare D1 เรียบร้อยแล้ว',
+        config: {
+          plan: nextConfig.plan,
+          accountId: nextConfig.accountId,
+          databaseId: nextConfig.databaseId,
+          hasApiToken: Boolean(nextConfig.apiToken),
+          maskedApiToken: maskToken(nextConfig.apiToken),
+        },
+        testResult,
+      });
+    }
+
     // หากไม่ตรงกับเส้นทางใดๆ
     return jsonResponse({ message: `API endpoint '${path}' not found` }, 404);
 
   } catch (err) {
     return jsonResponse({ error: err.message }, 500);
+  } finally {
+    if (shouldTrackD1Usage) {
+      const flushTask = flushD1UsageBuffer(rawDb);
+      if (typeof context.waitUntil === 'function') {
+        context.waitUntil(flushTask);
+      } else {
+        await flushTask.catch(() => { });
+      }
+    }
   }
 }
