@@ -56,7 +56,9 @@ export default function LeaveSummaryTable({ requests = null }) {
     leaveRequests: contextRequests,
     setSelectedLeaveDetail,
     showToast,
-    employees,
+    employees = [],
+    isAdmin,
+    currentUser,
   } = useLeave();
 
   // Use passed requests or fallback to all leaveRequests from context
@@ -74,9 +76,10 @@ export default function LeaveSummaryTable({ requests = null }) {
   const exportFiscalYearOptions = useMemo(() => {
     const yearsSet = new Set([defaultFiscalYearBE - 1, defaultFiscalYearBE, defaultFiscalYearBE + 1]);
     allRequests.forEach((r) => {
+      if (!r) return;
       const d = r.startDate || r.appliedDate || r.dateRange;
       if (d) {
-        const fy = getFiscalYearInfo(d).fiscalYearBE;
+        const fy = getFiscalYearInfo(d)?.fiscalYearBE;
         if (fy) yearsSet.add(fy);
       }
     });
@@ -91,8 +94,8 @@ export default function LeaveSummaryTable({ requests = null }) {
   const departments = useMemo(() => {
     const set = new Set([
       ...DEPARTMENT_OPTIONS,
-      ...employees.map((e) => e.department).filter(Boolean),
-      ...allRequests.map((r) => r.department).filter(Boolean),
+      ...(employees || []).map((e) => e?.department).filter(Boolean),
+      ...allRequests.map((r) => r?.department).filter(Boolean),
     ]);
     return Array.from(set).filter(Boolean);
   }, [allRequests, employees]);
@@ -101,7 +104,7 @@ export default function LeaveSummaryTable({ requests = null }) {
   const leaveTypes = useMemo(() => {
     const set = new Set(ALL_LEAVE_TYPES);
     allRequests.forEach((r) => {
-      if (r.type) set.add(r.type.trim());
+      if (r?.type) set.add(String(r.type).trim());
     });
     return Array.from(set).filter(Boolean);
   }, [allRequests]);
@@ -135,15 +138,16 @@ export default function LeaveSummaryTable({ requests = null }) {
   // Filtered requests based on criteria
   const filteredRequests = useMemo(() => {
     return allRequests.filter((r) => {
+      if (!r) return false;
       // 1. Search term match (ID, employee name, department, leave type, reason)
       if (searchTerm.trim()) {
         const q = searchTerm.trim().toLowerCase();
         const idStr = formatRequestId(r.id).toLowerCase();
-        const nameStr = (r.employeeName || '').toLowerCase();
-        const deptStr = (r.department || '').toLowerCase();
-        const typeStr = (r.type || '').toLowerCase();
-        const reasonStr = (r.reason || '').toLowerCase();
-        const subStr = (r.substitute || '').toLowerCase();
+        const nameStr = String(r.employeeName || '').toLowerCase();
+        const deptStr = String(r.department || '').toLowerCase();
+        const typeStr = String(r.type || '').toLowerCase();
+        const reasonStr = String(r.reason || '').toLowerCase();
+        const subStr = String(r.substitute || '').toLowerCase();
 
         const match =
           idStr.includes(q) ||
@@ -175,8 +179,8 @@ export default function LeaveSummaryTable({ requests = null }) {
 
       // 3. Type filter
       if (typeFilter !== 'all') {
-        const reqType = (r.type || '').trim();
-        const filterT = typeFilter.trim();
+        const reqType = String(r.type || '').trim();
+        const filterT = String(typeFilter).trim();
         if (reqType !== filterT && !reqType.includes(filterT) && !filterT.includes(reqType)) {
           return false;
         }
@@ -239,7 +243,7 @@ export default function LeaveSummaryTable({ requests = null }) {
             (req.userId && emp.raw_id && String(emp.raw_id) === String(req.userId)) ||
             (req.employeeId && emp.employeeId && String(emp.employeeId).toLowerCase() === String(req.employeeId).toLowerCase()) ||
             (req.employeeEmail && emp.email && String(emp.email).toLowerCase() === String(req.employeeEmail).toLowerCase()) ||
-            (req.employeeName && emp.name && emp.name.replace(/\s+/g, '') === req.employeeName.replace(/\s+/g, ''))
+            (req.employeeName && emp.name && String(emp.name).replace(/\s+/g, '') === String(req.employeeName).replace(/\s+/g, ''))
         ) || {
           id: req.employeeId || `emp-${req.id}`,
           raw_id: req.userId,
@@ -328,21 +332,22 @@ export default function LeaveSummaryTable({ requests = null }) {
 
   // Helper for Leave Type Badge styling
   const renderTypeBadge = (type) => {
+    const typeStr = String(type || '');
     let colorClass = 'bg-emerald-50 text-emerald-800 border-emerald-200';
-    if (type?.includes('ป่วย')) colorClass = 'bg-rose-50 text-rose-800 border-rose-200';
-    else if (type?.includes('กิจ')) colorClass = 'bg-teal-50 text-teal-800 border-teal-200';
-    else if (type?.includes('ช่วยเหลือภริยา') || type?.includes('ภริยา')) colorClass = 'bg-blue-50 text-blue-800 border-blue-200';
-    else if (type?.includes('คลอด')) colorClass = 'bg-purple-50 text-purple-800 border-purple-200';
-    else if (type?.includes('อุปสมบท') || type?.includes('ฮัจย์')) colorClass = 'bg-amber-50 text-amber-800 border-amber-200';
-    else if (type?.includes('ตรวจเลือก') || type?.includes('เตรียมพล') || type?.includes('ทหาร')) colorClass = 'bg-indigo-50 text-indigo-800 border-indigo-200';
-    else if (type?.includes('ศึกษา') || type?.includes('ฝึกอบรม')) colorClass = 'bg-cyan-50 text-cyan-800 border-cyan-200';
-    else if (type?.includes('ระหว่างประเทศ')) colorClass = 'bg-violet-50 text-violet-800 border-violet-200';
-    else if (type?.includes('คู่สมรส')) colorClass = 'bg-fuchsia-50 text-fuchsia-800 border-fuchsia-200';
-    else if (type?.includes('ฟื้นฟู')) colorClass = 'bg-orange-50 text-orange-800 border-orange-200';
+    if (typeStr.includes('ป่วย')) colorClass = 'bg-rose-50 text-rose-800 border-rose-200';
+    else if (typeStr.includes('กิจ')) colorClass = 'bg-teal-50 text-teal-800 border-teal-200';
+    else if (typeStr.includes('ช่วยเหลือภริยา') || typeStr.includes('ภริยา')) colorClass = 'bg-blue-50 text-blue-800 border-blue-200';
+    else if (typeStr.includes('คลอด')) colorClass = 'bg-purple-50 text-purple-800 border-purple-200';
+    else if (typeStr.includes('อุปสมบท') || typeStr.includes('ฮัจย์')) colorClass = 'bg-amber-50 text-amber-800 border-amber-200';
+    else if (typeStr.includes('ตรวจเลือก') || typeStr.includes('เตรียมพล') || typeStr.includes('ทหาร')) colorClass = 'bg-indigo-50 text-indigo-800 border-indigo-200';
+    else if (typeStr.includes('ศึกษา') || typeStr.includes('ฝึกอบรม')) colorClass = 'bg-cyan-50 text-cyan-800 border-cyan-200';
+    else if (typeStr.includes('ระหว่างประเทศ')) colorClass = 'bg-violet-50 text-violet-800 border-violet-200';
+    else if (typeStr.includes('คู่สมรส')) colorClass = 'bg-fuchsia-50 text-fuchsia-800 border-fuchsia-200';
+    else if (typeStr.includes('ฟื้นฟู')) colorClass = 'bg-orange-50 text-orange-800 border-orange-200';
 
     return (
       <span className={`px-2 py-0.5 rounded-lg text-xs font-semibold border ${colorClass}`}>
-        {type}
+        {typeStr}
       </span>
     );
   };
@@ -555,11 +560,12 @@ export default function LeaveSummaryTable({ requests = null }) {
                 </tr>
               ) : (
                 paginatedRequests.map((req) => {
-                  const emp = employees.find(
+                  const emp = (employees || []).find(
                     (e) =>
-                      (req.userId && (e.id === req.userId || e.raw_id === req.userId || String(e.raw_id) === String(req.userId))) ||
-                      (req.employeeId && e.employeeId && e.employeeId.toLowerCase() === req.employeeId.toLowerCase()) ||
-                      (req.employeeName && e.name && e.name.trim() === req.employeeName.trim())
+                      e &&
+                      ((req.userId && (e.id === req.userId || e.raw_id === req.userId || String(e.raw_id) === String(req.userId))) ||
+                        (req.employeeId && e.employeeId && String(e.employeeId).toLowerCase() === String(req.employeeId).toLowerCase()) ||
+                        (req.employeeName && e.name && String(e.name).trim() === String(req.employeeName).trim()))
                   );
                   const avatar =
                     emp?.avatar ||
