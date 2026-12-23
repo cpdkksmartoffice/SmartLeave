@@ -2746,6 +2746,10 @@ function getBangkokDateISO(date = new Date()) {
   return new Date(thMs).toISOString().slice(0, 10);
 }
 
+function getUtcDateISO(date = new Date()) {
+  return date.toISOString().slice(0, 10);
+}
+
 function shiftDateISO(isoDate, deltaDays) {
   const [y, m, d] = String(isoDate).split('-').map(Number);
   const dt = new Date(Date.UTC(y, (m || 1) - 1, (d || 1) + deltaDays));
@@ -3067,8 +3071,8 @@ async function saveD1AnalyticsConfig(rawDb, config) {
 }
 
 async function fetchCloudflareD1GraphQL({ accountId, databaseId, apiToken, startDate, endDate }) {
-  const todayISO = getBangkokDateISO();
-  const minAllowedStart = shiftDateISO(todayISO, -30); // Cloudflare D1 Analytics เก็บข้อมูลย้อนหลังสูงสุด ~31 วัน
+  const utcTodayISO = getUtcDateISO();
+  const minAllowedStart = shiftDateISO(utcTodayISO, -30); // Cloudflare D1 Analytics เก็บข้อมูลย้อนหลังสูงสุด ~31 วัน
   const effectiveStart = startDate < minAllowedStart ? minAllowedStart : startDate;
 
   const filterObj = {
@@ -3096,6 +3100,8 @@ async function fetchCloudflareD1GraphQL({ accountId, databaseId, apiToken, start
               writeQueries
               rowsRead
               rowsWritten
+            }
+            avg {
               queryBatchTimeMs
             }
           }
@@ -3160,11 +3166,14 @@ async function fetchCloudflareD1GraphQL({ accountId, databaseId, apiToken, start
       dbSizeBytes: 0,
       fromCloudflare: true,
     };
-    prev.readQueries += Number(row?.sum?.readQueries || 0);
-    prev.writeQueries += Number(row?.sum?.writeQueries || 0);
+    const rq = Number(row?.sum?.readQueries || 0);
+    const wq = Number(row?.sum?.writeQueries || 0);
+    const avgMs = Number(row?.avg?.queryBatchTimeMs || 0);
+    prev.readQueries += rq;
+    prev.writeQueries += wq;
     prev.rowsRead += Number(row?.sum?.rowsRead || 0);
     prev.rowsWritten += Number(row?.sum?.rowsWritten || 0);
-    prev.totalDurationMs += Number(row?.sum?.queryBatchTimeMs || 0);
+    prev.totalDurationMs += avgMs * Math.max(1, rq + wq);
     prev.fromCloudflare = true;
     dailyMap.set(dateKey, prev);
   }
@@ -3249,9 +3258,9 @@ async function buildD1UsageReport({ env, rawDb, period = 'daily', source = 'auto
 
   const config = await loadD1AnalyticsConfig(env, rawDb);
   const limits = D1_PLAN_LIMITS[config.plan] || D1_PLAN_LIMITS.free;
-  const todayISO = getBangkokDateISO();
-  const currentMonthKey = getMonthKeyFromISO(todayISO);
-  const lookbackStart = shiftDateISO(todayISO, -365);
+  const bangkokTodayISO = getBangkokDateISO();
+  const utcTodayISO = getUtcDateISO();
+  const lookbackStart = shiftDateISO(bangkokTodayISO, -365);
 
   const storageInfo = await inspectD1StorageAndTables(rawDb);
 
@@ -3297,8 +3306,8 @@ async function buildD1UsageReport({ env, rawDb, period = 'daily', source = 'auto
         accountId: config.accountId,
         databaseId: config.databaseId,
         apiToken: config.apiToken,
-        startDate: shiftDateISO(todayISO, -30),
-        endDate: todayISO,
+        startDate: shiftDateISO(utcTodayISO, -30),
+        endDate: utcTodayISO,
       });
       cfDailyMap = cfRes.dailyMap;
       cfLatestStorageBytes = cfRes.latestStorageBytes;
@@ -3308,6 +3317,10 @@ async function buildD1UsageReport({ env, rawDb, period = 'daily', source = 'auto
       dataSource = 'local';
     }
   }
+
+  // ใช้รอบวัน UTC เมื่อดึงจาก Cloudflare Analytics เพื่อตรงกับรอบรีเซ็ต 00:00 UTC บน Cloudflare Dashboard
+  const todayISO = dataSource === 'cloudflare' ? utcTodayISO : bangkokTodayISO;
+  const currentMonthKey = getMonthKeyFromISO(todayISO);
 
   // ผสานข้อมูลรายวัน (หากมี Cloudflare Analytics ให้ใช้เป็นหลักในกรอบ 31 วันล่าสุด และคง local tracker สำหรับเดือนก่อนหน้า)
   const mergedMap = new Map(localDailyMap);
@@ -7920,13 +7933,13 @@ export async function onRequest(context) {
       let testResult = null;
       if (body.testConnection && nextConfig.accountId && nextConfig.apiToken) {
         try {
-          const todayISO = getBangkokDateISO();
+          const utcTodayISO = getUtcDateISO();
           await fetchCloudflareD1GraphQL({
             accountId: nextConfig.accountId,
             databaseId: nextConfig.databaseId,
             apiToken: nextConfig.apiToken,
-            startDate: shiftDateISO(todayISO, -6),
-            endDate: todayISO,
+            startDate: shiftDateISO(utcTodayISO, -6),
+            endDate: utcTodayISO,
           });
           testResult = { success: true, message: 'เชื่อมต่อ Cloudflare GraphQL Analytics API สำเร็จ' };
         } catch (testErr) {
