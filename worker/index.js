@@ -955,10 +955,30 @@ async function sendOtpEmailWithGoogleScript({ scriptUrl, toEmail, otpCode, userN
       respJson = JSON.parse(respText);
     } catch (e) { }
 
+    if (!response.ok) {
+      return {
+        success: false,
+        error: `GAS_HTTP_${response.status}`,
+        message: `Google Apps Script ตอบกลับ HTTP ${response.status} — กรุณาตรวจสอบ URL (/exec) และการตั้งค่าสิทธิ์ Who has access เป็น Anyone`,
+      };
+    }
+
     if (respJson && respJson.success === false) {
       return {
         success: false,
         error: respJson.error || 'Google Apps Script ส่งอีเมลไม่สำเร็จ',
+        message: `Google Apps Script ส่งอีเมลไม่สำเร็จ: ${respJson.error || 'ไม่ทราบสาเหตุ'}`,
+      };
+    }
+
+    if (!respJson || respJson.success !== true) {
+      const isHtmlAuth = /accounts\.google\.com|ServiceLogin|<html/i.test(respText);
+      return {
+        success: false,
+        error: isHtmlAuth ? 'GAS_AUTH_OR_HTML_RESPONSE' : 'GAS_INVALID_RESPONSE',
+        message: isHtmlAuth
+          ? 'Google Apps Script ส่งหน้าเว็บ HTML/ล็อกอินกลับมาแทน JSON — กรุณาตรวจสอบว่าใช้ลิงก์ลงท้าย /exec และตั้งค่า Deploy → Who has access เป็น Anyone (ทุกคน)'
+          : 'Google Apps Script ไม่ตอบกลับสถานะสำเร็จ (JSON success: true) — กรุณาตรวจสอบโค้ดและ Executions log ใน Apps Script',
       };
     }
 
@@ -1147,10 +1167,18 @@ async function sendSmartLeaveEmail({ env, toEmail, toName, subject, htmlContent,
       const respText = await response.text();
       let respJson = null;
       try { respJson = JSON.parse(respText); } catch (e) { }
-      if (respJson && respJson.success === false) {
+      if (!response.ok) {
+        console.error('[sendSmartLeaveEmail GAS HTTP error]:', response.status);
+      } else if (respJson && respJson.success === true) {
+        return { success: true, provider: 'google_script' };
+      } else if (respJson && respJson.success === false) {
         console.error('[sendSmartLeaveEmail GAS returned error]:', respJson.error);
       } else {
-        return { success: true, provider: 'google_script' };
+        const isHtmlAuth = /accounts\.google\.com|ServiceLogin|<html/i.test(respText);
+        console.error(
+          '[sendSmartLeaveEmail GAS invalid response]:',
+          isHtmlAuth ? 'HTML/Login redirect (check /exec URL and Who has access = Anyone)' : respText.slice(0, 200)
+        );
       }
     } catch (err) {
       console.error('[sendSmartLeaveEmail GAS fetch error]:', err?.message);
