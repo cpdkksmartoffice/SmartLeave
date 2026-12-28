@@ -158,6 +158,7 @@ export default function LeaveDetailModal() {
       endDate: req.endDate || req.startDate || '',
       days: req.days || 1,
       reason: req.reason || '',
+      contactAddress: req.contactAddress || '',
       substitute: req.substitute || '',
       status: req.status || 'ยังไม่ยื่นเอกสาร',
       note: req.note || '',
@@ -275,6 +276,7 @@ export default function LeaveDetailModal() {
       dateRange,
       days: numDays || 1,
       reason: editForm.typeKey === 'vacation' ? '' : editForm.reason.trim(),
+      contactAddress: (editForm.contactAddress || '').trim(),
       substitute: editForm.typeKey === 'vacation' ? editForm.substitute.trim() : '',
     };
 
@@ -498,6 +500,19 @@ export default function LeaveDetailModal() {
                 </div>
               )}
 
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">
+                  ในระหว่างการลาครั้งนี้จะติดต่อกับข้าพเจ้าได้ที่
+                </label>
+                <textarea
+                  rows={2}
+                  value={editForm.contactAddress || ''}
+                  onChange={(e) => setEditForm({ ...editForm, contactAddress: e.target.value })}
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl outline-none focus:ring-2 focus:ring-emerald-500/20 text-slate-800 resize-none"
+                  placeholder="ระบุที่อยู่หรือช่องทางติดต่อระหว่างการลา..."
+                />
+              </div>
+
               {isAdminRole && (
                 <div className="grid grid-cols-2 gap-3 pt-2 border-t border-slate-100">
                   <div>
@@ -621,6 +636,18 @@ export default function LeaveDetailModal() {
                     {!isOwner && !isAdminRole && !req.reason
                       ? 'สงวนสิทธิ์ตามนโยบายคุ้มครองข้อมูลส่วนบุคคล (PDPA)'
                       : (req.reason || 'ไม่ได้ระบุเหตุผล')}
+                  </p>
+                </div>
+              )}
+
+              {/* Contact Address During Leave */}
+              {req.contactAddress && (
+                <div className="p-3.5 bg-slate-50 rounded-2xl border border-slate-100">
+                  <span className="text-xs text-slate-400 font-medium block mb-1">
+                    ในระหว่างการลาครั้งนี้จะติดต่อกับข้าพเจ้าได้ที่
+                  </span>
+                  <p className="text-slate-800 text-xs sm:text-sm font-normal leading-relaxed break-words">
+                    {req.contactAddress}
                   </p>
                 </div>
               )}

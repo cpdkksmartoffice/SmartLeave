@@ -107,6 +107,7 @@ CREATE TABLE IF NOT EXISTS leave_requests (
     period_type TEXT CHECK (period_type IN ('full', 'half_morning', 'half_afternoon')) DEFAULT 'full',
     total_days REAL NOT NULL,
     reason TEXT NOT NULL,
+    contact_address TEXT,
     substitute_user_id INTEGER REFERENCES users(user_id) ON DELETE SET NULL,
     substitute_name TEXT,
     status TEXT CHECK (status IN ('pending', 'approved', 'rejected', 'cancelled')) DEFAULT 'pending',

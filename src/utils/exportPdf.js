@@ -824,9 +824,14 @@ function resolveVacationEmployeeData(req) {
       ? String(req.substitute).trim()
       : '';
 
+  const cleanContact = req.contactAddress
+    ? String(req.contactAddress).replace(/[\r\n]+/g, ' ').trim()
+    : '';
   const cleanReason = req.reason ? String(req.reason).replace(/[\r\n]+/g, ' ').trim() : '';
   let contactLine = '';
-  if (cleanReason && phone) {
+  if (cleanContact) {
+    contactLine = cleanContact;
+  } else if (cleanReason && phone) {
     contactLine = `${cleanReason} (โทร. ${phone})`;
   } else if (cleanReason && email) {
     contactLine = `${cleanReason} (ติดต่อ: ${email})`;

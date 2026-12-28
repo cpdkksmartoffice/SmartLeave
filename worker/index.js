@@ -170,6 +170,7 @@ const SCHEMA_COLUMNS = {
     avatar_url: 'TEXT',
   },
   leave_requests: {
+    contact_address: 'TEXT',
     rejection_reason: 'TEXT',
     approved_at: 'TEXT',
     substitute_user_id: 'INTEGER',
@@ -4980,6 +4981,7 @@ export async function onRequest(context) {
     // GET /api/leaves
     // -------------------------------------------------------------
     if (path === '/leaves' && method === 'GET') {
+      await ensureTableColumns(env.DB, 'leave_requests', SCHEMA_COLUMNS.leave_requests).catch(() => { });
       const { results } = await env.DB.prepare(`
         SELECT 
           lr.request_id as id,
@@ -4999,6 +5001,7 @@ export async function onRequest(context) {
           lr.status as dbStatus,
           lr.review_stage as reviewStage,
           lr.reason,
+          COALESCE(lr.contact_address, '') as contactAddress,
           COALESCE(lr.rejection_reason, '') as note,
           COALESCE(lr.attachment_url, '') as attachmentUrl,
           COALESCE(lr.attachment_name, '') as attachmentName,
@@ -5042,6 +5045,7 @@ export async function onRequest(context) {
             ? {}
             : {
                 reason: '',
+                contactAddress: '',
                 note: '',
                 attachmentUrl: '',
                 attachmentName: '',
@@ -5960,7 +5964,7 @@ export async function onRequest(context) {
     // -------------------------------------------------------------
     if (path === '/leaves' && method === 'POST') {
       const body = await request.json().catch(() => ({}));
-      const { typeKey, startDate, endDate, days, reason, substitute, status, attachment, attachmentName, attachmentUrl } = body;
+      const { typeKey, startDate, endDate, days, reason, contactAddress, contact_address, substitute, status, attachment, attachmentName, attachmentUrl } = body;
 
       const tempReqNo = `TMP-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`;
 
@@ -6223,13 +6227,18 @@ export async function onRequest(context) {
         }
       }
 
+      const safeContactAddress =
+        typeof contactAddress === 'string'
+          ? contactAddress.trim()
+          : (typeof contact_address === 'string' ? contact_address.trim() : '');
+
       const insertRes = await env.DB.prepare(`
         INSERT INTO leave_requests (
-          request_no, user_id, leave_type_id, start_date, end_date, total_days, reason,
+          request_no, user_id, leave_type_id, start_date, end_date, total_days, reason, contact_address,
           substitute_user_id, substitute_name, status, review_stage, attachment_url, attachment_name,
           approved_at, created_at, updated_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? = 'approved' THEN datetime('now', '+7 hours') ELSE NULL END, datetime('now', '+7 hours'), datetime('now', '+7 hours'))
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? = 'approved' THEN datetime('now', '+7 hours') ELSE NULL END, datetime('now', '+7 hours'), datetime('now', '+7 hours'))
       `).bind(
         tempReqNo,
         userId,
@@ -6238,6 +6247,7 @@ export async function onRequest(context) {
         safeEnd,
         safeDays,
         safeReason,
+        safeContactAddress || null,
         substituteUserId,
         substituteName,
         mapped.dbStatus,
@@ -6351,12 +6361,13 @@ export async function onRequest(context) {
       const idMatch = path.match(/^\/leaves\/([^/]+)$/);
       const leaveId = idMatch[1];
       const body = await request.json().catch(() => ({}));
-      const { typeKey, startDate, endDate, days, reason, substitute, status, note, attachment, attachmentName, attachmentUrl } = body;
+      const { typeKey, startDate, endDate, days, reason, contactAddress, contact_address, substitute, status, note, attachment, attachmentName, attachmentUrl } = body;
 
       const reqInfo = await findLeaveRequest(env.DB, leaveId);
       if (!reqInfo) {
         return jsonResponse({ error: 'ไม่พบคำขอลางานที่ต้องการแก้ไข' }, 404);
       }
+      await ensureTableColumns(env.DB, 'leave_requests', SCHEMA_COLUMNS.leave_requests).catch(() => { });
 
       if (!authUser.isAdmin && Number(reqInfo.user_id) !== Number(authUser.userId)) {
         return jsonResponse({ success: false, message: 'ไม่มีสิทธิ์แก้ไขคำขอลาของผู้อื่น' }, 403);
@@ -6467,6 +6478,11 @@ export async function onRequest(context) {
         reason !== undefined && reason !== null
           ? String(reason)
           : (reqInfo.reason ?? '');
+      const rawContactEdit = contactAddress !== undefined ? contactAddress : contact_address;
+      const safeContactAddress =
+        rawContactEdit !== undefined && rawContactEdit !== null
+          ? (String(rawContactEdit).trim() || null)
+          : (reqInfo.contact_address ?? null);
       const safeNote = authUser.isAdmin
         ? (note !== undefined && note !== null ? String(note) : (reqInfo.rejection_reason ?? null))
         : (reqInfo.rejection_reason ?? null);
@@ -6506,6 +6522,7 @@ export async function onRequest(context) {
             end_date = ?,
             total_days = ?,
             reason = ?,
+            contact_address = ?,
             substitute_user_id = ?,
             substitute_name = ?,
             rejection_reason = ?,
@@ -6522,6 +6539,7 @@ export async function onRequest(context) {
         safeEnd,
         parsedDays,
         safeReason,
+        safeContactAddress,
         nextSubUserId,
         nextSubName,
         safeNote,

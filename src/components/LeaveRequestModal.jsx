@@ -264,6 +264,7 @@ export default function LeaveRequestModal() {
   const [endDate, setEndDate] = useState(getInitialStartDate);
   const [durationMode, setDurationMode] = useState('full'); // 'full', 'half-morning', 'half-afternoon'
   const [reason, setReason] = useState('');
+  const [contactAddress, setContactAddress] = useState('');
   const [substitute, setSubstitute] = useState('');
   const [fileName, setFileName] = useState('');
   const [fileData, setFileData] = useState('');
@@ -335,6 +336,7 @@ export default function LeaveRequestModal() {
       setSelectedEmployeeId('');
       setEmployeeSearchQuery('');
       setIsEmployeeDropdownOpen(false);
+      setContactAddress('');
       setCancelMode('all');
       setSelectedCancelDates([]);
       if (typeof setPreselectedCancelId === 'function' && preselectedCancelId) {
@@ -559,6 +561,7 @@ export default function LeaveRequestModal() {
     endDate,
     durationMode,
     reason,
+    contactAddress,
     substitute,
     selectedEmployeeId,
     activeApplicant?.name,
@@ -627,6 +630,7 @@ export default function LeaveRequestModal() {
             endDate,
             days: daysCount,
             reason: reason.trim(),
+            contactAddress: contactAddress.trim(),
             substitute: substitute.trim(),
             accumulatedVacation: activeApplicant?.accumulatedVacation,
             allRequests: allRequestsForPdf,
@@ -958,6 +962,7 @@ export default function LeaveRequestModal() {
           ? 'ครึ่งวันบ่าย'
           : 'เต็มวัน',
       reason: finalReason,
+      contactAddress: contactAddress.trim(),
       substitute: leaveType === 'vacation' ? substitute.trim() : '',
       attachment: fileName,
       attachmentName: fileName,
@@ -994,6 +999,7 @@ export default function LeaveRequestModal() {
       setConfirmAction(null);
       setIsSuccess(true);
       setReason('');
+      setContactAddress('');
       setSubstitute('');
       setFileName('');
       setFileData('');
@@ -1717,6 +1723,23 @@ export default function LeaveRequestModal() {
                     />
                   </div>
                 )}
+
+                {/* ช่องทางติดต่อระหว่างการลา (ดึงเติมลงแบบฟอร์ม PDF อัตโนมัติ) */}
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    ในระหว่างการลาครั้งนี้จะติดต่อกับข้าพเจ้าได้ที่
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={contactAddress}
+                    onChange={(e) => {
+                      setContactAddress(e.target.value);
+                      setErrorMsg('');
+                    }}
+                    placeholder="ระบุที่อยู่หรือช่องทางติดต่อระหว่างการลา เช่น บ้านเลขที่ ... ต. ... อ. ... จ. ... หรือ โทร. ..."
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-600 outline-none resize-none text-slate-800 placeholder-slate-400"
+                  />
+                </div>
 
                 {/* Attachment */}
                 <div>
@@ -2482,6 +2505,14 @@ export default function LeaveRequestModal() {
                       <span className="text-slate-500 text-xs block mb-1">เหตุผลการลา:</span>
                       <p className="text-slate-700 text-xs bg-white p-2.5 rounded-xl border border-slate-200/70 break-words">
                         {confirmAction.payload.reason}
+                      </p>
+                    </div>
+                  )}
+                  {confirmAction.payload.contactAddress && (
+                    <div className="pt-2 border-t border-slate-200/70">
+                      <span className="text-slate-500 text-xs block mb-1">ติดต่อระหว่างลาได้ที่:</span>
+                      <p className="text-slate-700 text-xs bg-white p-2.5 rounded-xl border border-slate-200/70 break-words">
+                        {confirmAction.payload.contactAddress}
                       </p>
                     </div>
                   )}
