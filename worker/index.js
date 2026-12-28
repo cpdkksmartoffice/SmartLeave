@@ -7464,7 +7464,7 @@ export async function onRequest(context) {
         const rawProfileHire = body.hireDate !== undefined ? body.hireDate : body.hire_date;
         const nextProfileHireDate = (typeof rawProfileHire === 'string' && rawProfileHire.trim())
           ? rawProfileHire.trim()
-          : (rawProfileHire === '' ? null : (user.hire_date ?? null));
+          : (user.hire_date ?? null);
         if (nextProfileHireDate && !isValidIsoDate(nextProfileHireDate)) {
           return jsonResponse({ success: false, message: 'รูปแบบวันที่เริ่มงานไม่ถูกต้อง (ต้องเป็น YYYY-MM-DD)' }, 400);
         }
@@ -7633,6 +7633,8 @@ export async function onRequest(context) {
         }, 400);
       }
 
+      await ensureTableColumns(env.DB, 'users', SCHEMA_COLUMNS.users);
+
       const targetUser = await env.DB.prepare(`
         SELECT u.*, d.name_th as department_name
         FROM users u
@@ -7645,7 +7647,14 @@ export async function onRequest(context) {
         return jsonResponse({ success: false, message: 'ไม่พบข้อมูลผู้ใช้งานในระบบ' }, 404);
       }
 
-      const oldHireDate = String(targetUser.hire_date || '').trim();
+      const dbOldHireDate = String(targetUser.hire_date || '').trim();
+      const rawBodyOldHire = body.oldHireDate ?? body.old_hire_date ?? '';
+      const bodyOldHireDate =
+        typeof rawBodyOldHire === 'string' && isValidIsoDate(rawBodyOldHire.trim())
+          ? rawBodyOldHire.trim()
+          : '';
+      const oldHireDate = dbOldHireDate || bodyOldHireDate;
+      const oldYearsOfService = resolveUserYearsOfService(oldHireDate, targetUser.years_of_service ?? 0);
       if (oldHireDate && oldHireDate === requestedHireDate) {
         return jsonResponse({
           success: false,
@@ -7683,7 +7692,9 @@ export async function onRequest(context) {
       ).run();
 
       const newReqId = ins?.meta?.last_row_id || ins?.meta?.lastRowId;
-      const oldThai = oldHireDate ? formatThaiDateBE(oldHireDate) : 'ยังไม่ได้ระบุ';
+      const oldThai = oldHireDate
+        ? formatThaiDateBE(oldHireDate)
+        : (oldYearsOfService > 0 ? `อายุงานเดิม ${oldYearsOfService} ปี` : 'ยังไม่ได้ระบุ');
       const newThai = formatThaiDateBE(requestedHireDate);
 
       // แจ้งเตือนผู้ดูแลระบบ (Admin) เพื่อตรวจสอบและกดยืนยันการเปลี่ยนวันเริ่มงาน
@@ -7721,6 +7732,7 @@ export async function onRequest(context) {
           position: posName,
           employmentType: empType,
           oldHireDate: oldHireDate || '',
+          oldYearsOfService,
           requestedHireDate,
           status: 'pending',
           verifyUrl: 'https://dpis.cpd.go.th',
@@ -7729,43 +7741,54 @@ export async function onRequest(context) {
     }
 
     if (path === '/hire-date-requests' && method === 'GET') {
+      await ensureTableColumns(env.DB, 'users', SCHEMA_COLUMNS.users);
       const q = authUser.isAdmin
         ? await env.DB.prepare(`
-            SELECT * FROM hire_date_change_requests
-            ORDER BY created_at DESC, request_id DESC
+            SELECT r.*, u.hire_date as current_hire_date, u.years_of_service as current_years_of_service, u.employment_type as current_emp_type
+            FROM hire_date_change_requests r
+            LEFT JOIN users u ON r.user_id = u.user_id
+            ORDER BY r.created_at DESC, r.request_id DESC
             LIMIT 100
           `).all().catch(() => ({ results: [] }))
         : await env.DB.prepare(`
-            SELECT * FROM hire_date_change_requests
-            WHERE user_id = ?
-            ORDER BY created_at DESC, request_id DESC
+            SELECT r.*, u.hire_date as current_hire_date, u.years_of_service as current_years_of_service, u.employment_type as current_emp_type
+            FROM hire_date_change_requests r
+            LEFT JOIN users u ON r.user_id = u.user_id
+            WHERE r.user_id = ?
+            ORDER BY r.created_at DESC, r.request_id DESC
             LIMIT 20
           `).bind(authUser.userId).all().catch(() => ({ results: [] }));
 
-      const items = (q.results || []).map((r) => ({
-        id: r.request_id,
-        userId: r.user_id,
-        employeeCode: r.employee_code || '',
-        employeeName: r.employee_name || '',
-        department: r.department || '',
-        position: r.position || '',
-        employmentType: r.employment_type || 'ข้าราชการ',
-        oldHireDate: r.old_hire_date || '',
-        requestedHireDate: r.requested_hire_date || '',
-        status: r.status || 'pending',
-        adminRemark: r.admin_remark || '',
-        decidedBy: r.decided_by || null,
-        decidedAt: r.decided_at || '',
-        createdAt: r.created_at || '',
-        verifyUrl: 'https://dpis.cpd.go.th',
-      }));
+      const items = (q.results || []).map((r) => {
+        const effOldHire = r.old_hire_date || (r.status === 'pending' ? (r.current_hire_date || '') : '');
+        return {
+          id: r.request_id,
+          userId: r.user_id,
+          employeeCode: r.employee_code || '',
+          employeeName: r.employee_name || '',
+          department: r.department || '',
+          position: r.position || '',
+          employmentType: r.current_emp_type || r.employment_type || 'ข้าราชการ',
+          oldHireDate: effOldHire,
+          currentHireDate: r.current_hire_date || '',
+          oldYearsOfService: resolveUserYearsOfService(effOldHire, r.current_years_of_service ?? 0),
+          requestedHireDate: r.requested_hire_date || '',
+          status: r.status || 'pending',
+          adminRemark: r.admin_remark || '',
+          decidedBy: r.decided_by || null,
+          decidedAt: r.decided_at || '',
+          createdAt: r.created_at || '',
+          verifyUrl: 'https://dpis.cpd.go.th',
+        };
+      });
       return jsonResponse({ success: true, requests: items });
     }
 
     if (path.match(/^\/hire-date-requests\/(\d+)$/) && method === 'GET') {
+      await ensureTableColumns(env.DB, 'users', SCHEMA_COLUMNS.users);
       const reqId = Number(path.match(/^\/hire-date-requests\/(\d+)$/)[1]);
       const row = await env.DB.prepare(`
-        SELECT r.*, u.hire_date as current_hire_date, u.employment_type as current_emp_type
+        SELECT r.*, u.hire_date as current_hire_date, u.years_of_service as current_years_of_service, u.employment_type as current_emp_type
         FROM hire_date_change_requests r
         LEFT JOIN users u ON r.user_id = u.user_id
         WHERE r.request_id = ?
@@ -7779,6 +7802,7 @@ export async function onRequest(context) {
         return jsonResponse({ success: false, message: 'ไม่มีสิทธิ์เข้าถึงคำขอนี้' }, 403);
       }
 
+      const effOldHire = row.old_hire_date || (row.status === 'pending' ? (row.current_hire_date || '') : '');
       return jsonResponse({
         success: true,
         request: {
@@ -7789,8 +7813,9 @@ export async function onRequest(context) {
           department: row.department || '',
           position: row.position || '',
           employmentType: row.current_emp_type || row.employment_type || 'ข้าราชการ',
-          oldHireDate: row.old_hire_date || '',
+          oldHireDate: effOldHire,
           currentHireDate: row.current_hire_date || '',
+          oldYearsOfService: resolveUserYearsOfService(effOldHire, row.current_years_of_service ?? 0),
           requestedHireDate: row.requested_hire_date || '',
           status: row.status || 'pending',
           adminRemark: row.admin_remark || '',
