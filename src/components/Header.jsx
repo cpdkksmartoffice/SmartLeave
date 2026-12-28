@@ -107,6 +107,7 @@ export default function Header({ onMenuClick, desktopSidebarOpen = true, onToggl
     setActiveTab,
     logout,
     isAdmin,
+    employees,
     showToast,
     fetchLiveDatabaseData,
   } = useLeave();
@@ -674,6 +675,23 @@ export default function Header({ onMenuClick, desktopSidebarOpen = true, onToggl
                 </div>
 
                 <div className="flex items-start space-x-2.5 pt-1">
+                  <Calendar className="w-4 h-4 text-emerald-600 flex-shrink-0 mt-0.5" />
+                  <div>
+                    <span className="text-[11px] text-slate-400 block">วัน/เดือน/ปีที่เริ่มงาน</span>
+                    {(() => {
+                      const hDate = currentUser?.hireDate || currentUser?.hire_date || '';
+                      const calc = calculateServiceFromHireDate(hDate);
+                      return (
+                        <span className="font-medium text-slate-700">
+                          {hDate ? formatThaiDateBE(hDate) : 'ยังไม่ได้ระบุ'}
+                          {calc ? ` (อายุงาน ${calc.label})` : ''}
+                        </span>
+                      );
+                    })()}
+                  </div>
+                </div>
+
+                <div className="flex items-start space-x-2.5 pt-1">
                   <Mail className="w-4 h-4 text-emerald-600 flex-shrink-0 mt-0.5" />
                   <div className="min-w-0">
                     <span className="text-[11px] text-slate-400 block">อีเมล</span>
@@ -785,6 +803,21 @@ export default function Header({ onMenuClick, desktopSidebarOpen = true, onToggl
               </div>
             ) : (() => {
               const req = hireDateModal.request;
+              const matchedEmp = (employees || []).find(
+                (e) =>
+                  (e.raw_id && req.userId && Number(e.raw_id) === Number(req.userId)) ||
+                  (e.id && req.userId && String(e.id) === `usr-${req.userId}`) ||
+                  (e.employeeId && req.employeeCode && e.employeeId === req.employeeCode)
+              );
+              const effectiveOldHireDate =
+                req.oldHireDate ||
+                (req.status === 'pending' ? req.currentHireDate : '') ||
+                (req.status === 'pending' ? (matchedEmp?.hireDate || matchedEmp?.hire_date || '') : '');
+              const oldService = calculateServiceFromHireDate(effectiveOldHireDate);
+              const oldYears = oldService
+                ? oldService.years
+                : Number(req.oldYearsOfService ?? matchedEmp?.yearsOfService ?? 0);
+              const oldVacRule = getVacationEntitlement(req.employmentType || 'ข้าราชการ', oldYears);
               const newService = calculateServiceFromHireDate(req.requestedHireDate);
               const newYears = newService ? newService.years : 0;
               const vacRule = getVacationEntitlement(req.employmentType || 'ข้าราชการ', newYears);
@@ -836,7 +869,18 @@ export default function Header({ onMenuClick, desktopSidebarOpen = true, onToggl
                         วัน/เดือน/ปีที่เริ่มงานเดิม
                       </span>
                       <span className="font-semibold text-slate-700 text-sm">
-                        {req.oldHireDate ? formatThaiDateBE(req.oldHireDate) : 'ยังไม่ได้ระบุ'}
+                        {effectiveOldHireDate
+                          ? formatThaiDateBE(effectiveOldHireDate)
+                          : oldYears > 0
+                          ? `อายุงานเดิม ${oldYears} ปี`
+                          : 'ยังไม่ได้ระบุ'}
+                      </span>
+                      <span className="block text-[11px] text-slate-500 mt-1">
+                        {effectiveOldHireDate && oldService
+                          ? `อายุงานเดิม: ${oldService.label} (${oldVacRule.ruleLabel})`
+                          : oldYears > 0
+                          ? `ยังไม่เคยระบุวันที่เริ่มงาน (${oldVacRule.ruleLabel})`
+                          : `อายุงานเดิม 0 ปี (${oldVacRule.ruleLabel})`}
                       </span>
                     </div>
                     <div className="p-3.5 rounded-2xl bg-emerald-50/80 border-2 border-emerald-300">

@@ -419,10 +419,13 @@ class ApiService {
   // ==========================================
   // 9. คำขอแก้ไขวัน/เดือน/ปีที่เริ่มงาน (ต้องให้ Admin ยืนยัน)
   // ==========================================
-  async requestHireDateChange(requestedHireDate) {
+  async requestHireDateChange(requestedHireDate, oldHireDate = '') {
     return this.request('/hire-date-requests', {
       method: 'POST',
-      body: JSON.stringify({ requestedHireDate }),
+      body: JSON.stringify({
+        requestedHireDate,
+        ...(oldHireDate ? { oldHireDate } : {}),
+      }),
     });
   }
 

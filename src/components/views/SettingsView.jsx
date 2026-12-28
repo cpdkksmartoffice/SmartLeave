@@ -575,7 +575,7 @@ export default function SettingsView() {
         let hireDateReqSuccess = false;
         if (hasHireDateChange && api && api.requestHireDateChange) {
           try {
-            const reqRes = await api.requestHireDateChange(nextHireDateInput);
+            const reqRes = await api.requestHireDateChange(nextHireDateInput, currentSavedHireDate);
             if (reqRes && reqRes.success) {
               hireDateReqSuccess = true;
               setPendingHireDateReq(reqRes.request || {

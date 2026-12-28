@@ -3078,6 +3078,10 @@ export function LeaveProvider({ children }) {
           raw_id: updatedUser.raw_id,
           employeeId: updatedUser.employeeId,
         };
+        if (updatedData.hireDate === undefined && updatedData.hire_date === undefined) {
+          delete apiPayload.hireDate;
+          delete apiPayload.hire_date;
+        }
         if (!isProfileAdmin) {
           delete apiPayload.gender;
           delete apiPayload.employmentType;
