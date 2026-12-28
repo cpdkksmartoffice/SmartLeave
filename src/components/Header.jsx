@@ -21,8 +21,13 @@ import {
   BadgeCheck,
   Maximize2,
   PanelLeftOpen,
+  Calendar,
+  ExternalLink,
+  Check,
 } from 'lucide-react';
-import { useLeave } from '../context/LeaveContext';
+import { useLeave, getVacationEntitlement } from '../context/LeaveContext';
+import api from '../services/api';
+import { formatThaiDateBE, calculateServiceFromHireDate } from '../utils/thaiDate';
 
 // Helper: แสดงชื่อ-สกุล สำหรับมุมขวาบนโดยไม่ต้องใส่คำนำหน้า
 export const getDisplayNameWithoutPrefix = (user) => {
@@ -102,12 +107,108 @@ export default function Header({ onMenuClick, desktopSidebarOpen = true, onToggl
     setActiveTab,
     logout,
     isAdmin,
+    showToast,
+    fetchLiveDatabaseData,
   } = useLeave();
 
   const [isProfileMenuOpen, setIsProfileMenuOpen] = useState(false);
   const [isProfilePreviewOpen, setIsProfilePreviewOpen] = useState(false);
   const [isNotifDropdownOpen, setIsNotifDropdownOpen] = useState(false);
   const [currentDateTime, setCurrentDateTime] = useState(new Date());
+  const [hireDateModal, setHireDateModal] = useState({
+    isOpen: false,
+    loading: false,
+    request: null,
+    fallbackNotif: null,
+    error: '',
+  });
+  const [hireDateRemark, setHireDateRemark] = useState('');
+  const [isProcessingHireDate, setIsProcessingHireDate] = useState(false);
+
+  const openHireDateRequestModal = async (notif) => {
+    setIsNotifDropdownOpen(false);
+    setHireDateRemark('');
+    setHireDateModal({
+      isOpen: true,
+      loading: true,
+      request: null,
+      fallbackNotif: notif,
+      error: '',
+    });
+
+    const match = String(notif?.linkUrl || '').match(/\/hire-date-request\/(\d+)/);
+    const reqId = match ? match[1] : null;
+    try {
+      let reqData = null;
+      if (reqId && api?.getHireDateRequestById) {
+        const res = await api.getHireDateRequestById(reqId);
+        if (res && res.success && res.request) {
+          reqData = res.request;
+        }
+      } else if (api?.getHireDateRequests) {
+        const res = await api.getHireDateRequests();
+        if (res && res.success && Array.isArray(res.requests)) {
+          reqData = res.requests.find((r) => r.status === 'pending') || res.requests[0] || null;
+        }
+      }
+      setHireDateModal((prev) => ({
+        ...prev,
+        loading: false,
+        request: reqData,
+        error: reqData ? '' : 'ไม่พบรายละเอียดคำขอแก้ไขวันเริ่มงานนี้ในระบบ',
+      }));
+    } catch (err) {
+      setHireDateModal((prev) => ({
+        ...prev,
+        loading: false,
+        error: err?.message || 'ไม่สามารถโหลดข้อมูลคำขอแก้ไขวันเริ่มงานได้',
+      }));
+    }
+  };
+
+  const handleDecideHireDateRequest = async (action) => {
+    const req = hireDateModal.request;
+    if (!req || !req.id || isProcessingHireDate) return;
+    setIsProcessingHireDate(true);
+    try {
+      const res =
+        action === 'approve'
+          ? await api.approveHireDateRequest(req.id, hireDateRemark.trim())
+          : await api.rejectHireDateRequest(req.id, hireDateRemark.trim());
+
+      if (res && res.success) {
+        if (hireDateModal.fallbackNotif?.id) {
+          markNotificationRead(hireDateModal.fallbackNotif.id);
+        }
+        setHireDateModal((prev) => ({
+          ...prev,
+          request: {
+            ...prev.request,
+            status: action === 'approve' ? 'approved' : 'rejected',
+            adminRemark: hireDateRemark.trim(),
+          },
+        }));
+        if (showToast) {
+          showToast(
+            res.message ||
+              (action === 'approve'
+                ? 'ยืนยันการเปลี่ยนวันเริ่มงานเรียบร้อยแล้ว'
+                : 'ปฏิเสธคำขอแก้ไขวันเริ่มงานเรียบร้อยแล้ว'),
+            'success'
+          );
+        }
+        if (fetchLiveDatabaseData) {
+          fetchLiveDatabaseData(true).catch(() => {});
+        }
+      } else if (showToast) {
+        showToast(res?.message || 'ไม่สามารถดำเนินการคำขอได้', 'error');
+      }
+    } catch (err) {
+      if (showToast) showToast(err?.message || 'เกิดข้อผิดพลาดในการดำเนินการ', 'error');
+    } finally {
+      setIsProcessingHireDate(false);
+    }
+  };
 
   useEffect(() => {
     if (!isProfilePreviewOpen) return;
@@ -275,11 +376,22 @@ export default function Header({ onMenuClick, desktopSidebarOpen = true, onToggl
                       key={notif.id}
                       onClick={() => {
                         markNotificationRead(notif.id);
+                        const isHireDateNotif =
+                          notif.type === 'hire_date_request' ||
+                          String(notif.linkUrl || '').startsWith('/hire-date-request/') ||
+                          notif.title?.includes('แก้ไขวันเริ่มงาน');
+                        if (isAdmin && isHireDateNotif) {
+                          openHireDateRequestModal(notif);
+                          return;
+                        }
                         if (isAdmin && (notif.linkUrl === '/cancel-approvals' || notif.title?.includes('ยกเลิกวันลา') || notif.title?.includes('ยกเลิกการลา'))) {
                           setActiveTab('cancel-approvals');
                           setIsNotifDropdownOpen(false);
                         } else if (isAdmin && notif.linkUrl === '/approver') {
                           setActiveTab('approver');
+                          setIsNotifDropdownOpen(false);
+                        } else if (!isAdmin && (notif.linkUrl === '/settings' || notif.title?.includes('วันเริ่มงาน'))) {
+                          setActiveTab('settings');
                           setIsNotifDropdownOpen(false);
                         } else if (!isAdmin) {
                           setActiveTab('history');
@@ -291,6 +403,11 @@ export default function Header({ onMenuClick, desktopSidebarOpen = true, onToggl
                       }`}
                     >
                       <div className="mt-0.5">
+                        {notif.type === 'hire_date_request' && (
+                          <div className="w-7 h-7 rounded-full bg-amber-100 text-amber-700 flex items-center justify-center">
+                            <Calendar className="w-4 h-4" />
+                          </div>
+                        )}
                         {notif.type === 'approved' && (
                           <div className="w-7 h-7 rounded-full bg-emerald-100 text-emerald-600 flex items-center justify-center">
                             <CheckCircle className="w-4 h-4" />
@@ -311,7 +428,7 @@ export default function Header({ onMenuClick, desktopSidebarOpen = true, onToggl
                             <AlertCircle className="w-4 h-4" />
                           </div>
                         )}
-                        {notif.type !== 'approved' && notif.type !== 'pending' && notif.type !== 'status' && notif.type !== 'rejected' && notif.type !== 'warning' && (
+                        {notif.type !== 'hire_date_request' && notif.type !== 'approved' && notif.type !== 'pending' && notif.type !== 'status' && notif.type !== 'rejected' && notif.type !== 'warning' && (
                           <div className="w-7 h-7 rounded-full bg-blue-100 text-blue-600 flex items-center justify-center">
                             <Info className="w-4 h-4" />
                           </div>
@@ -595,6 +712,227 @@ export default function Header({ onMenuClick, desktopSidebarOpen = true, onToggl
             >
               ปิดหน้าต่าง
             </button>
+          </div>
+        </div>
+      </div>
+    )}
+
+    {/* Admin Modal: ตรวจสอบและยืนยันคำขอแก้ไขวัน/เดือน/ปีที่เริ่มงาน */}
+    {hireDateModal.isOpen && (
+      <div
+        className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm animate-in fade-in duration-150"
+        onClick={() => setHireDateModal((prev) => ({ ...prev, isOpen: false }))}
+      >
+        <div
+          className="bg-white rounded-3xl max-w-lg w-full shadow-2xl border border-slate-100 overflow-hidden animate-in zoom-in-95 duration-200"
+          onClick={(e) => e.stopPropagation()}
+        >
+          {/* Header */}
+          <div className="px-6 py-4 bg-gradient-to-r from-[#2E6F4E] to-[#38845D] text-white flex items-center justify-between gap-3">
+            <div className="flex items-center space-x-3">
+              <div className="w-10 h-10 rounded-2xl bg-white/15 flex items-center justify-center flex-shrink-0">
+                <Calendar className="w-5 h-5 text-emerald-100" />
+              </div>
+              <div>
+                <h3 className="font-bold text-base leading-tight">
+                  ยืนยันคำขอแก้ไขวันเริ่มงาน
+                </h3>
+                <p className="text-[11px] text-emerald-100/90 mt-0.5">
+                  ตรวจสอบข้อมูลพนักงานก่อนยืนยันการเปลี่ยนแปลง
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setHireDateModal((prev) => ({ ...prev, isOpen: false }))}
+              className="p-1.5 rounded-full hover:bg-white/15 transition-colors"
+              title="ปิดหน้าต่าง"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+
+          {/* Body */}
+          <div className="p-6 space-y-4 text-xs sm:text-sm max-h-[75vh] overflow-y-auto">
+            {hireDateModal.loading ? (
+              <div className="py-10 flex flex-col items-center justify-center text-slate-500 space-y-2">
+                <div className="w-7 h-7 border-3 border-emerald-600/30 border-t-emerald-600 rounded-full animate-spin" />
+                <span className="text-xs">กำลังโหลดรายละเอียดคำขอ...</span>
+              </div>
+            ) : hireDateModal.error || !hireDateModal.request ? (
+              <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-amber-900 space-y-2">
+                <p className="font-semibold flex items-center gap-1.5">
+                  <AlertCircle className="w-4 h-4 text-amber-600 flex-shrink-0" />
+                  <span>{hireDateModal.fallbackNotif?.title || 'คำขอแก้ไขวันเริ่มงาน'}</span>
+                </p>
+                {hireDateModal.fallbackNotif?.description && (
+                  <p className="text-xs text-slate-700 leading-relaxed">
+                    {hireDateModal.fallbackNotif.description}
+                  </p>
+                )}
+                <div className="pt-2 border-t border-amber-200/70 text-xs">
+                  สามารถตรวจสอบได้ที่{' '}
+                  <a
+                    href="https://dpis.cpd.go.th"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="font-semibold text-emerald-700 hover:text-emerald-900 underline inline-flex items-center gap-1"
+                  >
+                    <span>https://dpis.cpd.go.th</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                </div>
+              </div>
+            ) : (() => {
+              const req = hireDateModal.request;
+              const newService = calculateServiceFromHireDate(req.requestedHireDate);
+              const newYears = newService ? newService.years : 0;
+              const vacRule = getVacationEntitlement(req.employmentType || 'ข้าราชการ', newYears);
+              return (
+                <>
+                  {/* สถานะคำขอ */}
+                  <div className="flex items-center justify-between flex-wrap gap-2">
+                    <span className="text-xs font-semibold text-slate-500">สถานะคำขอ</span>
+                    {req.status === 'pending' && (
+                      <span className="px-3 py-1 rounded-full text-xs font-bold bg-amber-100 text-amber-800 border border-amber-200">
+                        รอผู้ดูแลระบบยืนยัน
+                      </span>
+                    )}
+                    {req.status === 'approved' && (
+                      <span className="px-3 py-1 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800 border border-emerald-200">
+                        ยืนยันการเปลี่ยนเรียบร้อยแล้ว
+                      </span>
+                    )}
+                    {req.status === 'rejected' && (
+                      <span className="px-3 py-1 rounded-full text-xs font-bold bg-rose-100 text-rose-700 border border-rose-200">
+                        ไม่อนุมัติคำขอแล้ว
+                      </span>
+                    )}
+                    {req.status === 'superseded' && (
+                      <span className="px-3 py-1 rounded-full text-xs font-bold bg-slate-100 text-slate-600 border border-slate-200">
+                        ถูกแทนที่ด้วยคำขอใหม่แล้ว
+                      </span>
+                    )}
+                  </div>
+
+                  {/* ชื่อพนักงาน */}
+                  <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200/80 space-y-1.5">
+                    <div className="flex items-center gap-2 text-xs text-slate-500 font-medium">
+                      <User className="w-4 h-4 text-emerald-600" />
+                      <span>ชื่อพนักงาน</span>
+                    </div>
+                    <p className="text-base font-bold text-slate-800">
+                      {req.employeeName || '-'}
+                    </p>
+                    <p className="text-xs text-slate-500">
+                      {[req.position, req.department, req.employmentType].filter(Boolean).join(' • ')}
+                    </p>
+                  </div>
+
+                  {/* วันเดือนปีที่เริ่มงาน (เดิม vs ที่ต้องการแก้ไข) */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="p-3.5 rounded-2xl bg-white border border-slate-200">
+                      <span className="text-[11px] font-medium text-slate-400 block mb-1">
+                        วัน/เดือน/ปีที่เริ่มงานเดิม
+                      </span>
+                      <span className="font-semibold text-slate-700 text-sm">
+                        {req.oldHireDate ? formatThaiDateBE(req.oldHireDate) : 'ยังไม่ได้ระบุ'}
+                      </span>
+                    </div>
+                    <div className="p-3.5 rounded-2xl bg-emerald-50/80 border-2 border-emerald-300">
+                      <span className="text-[11px] font-semibold text-emerald-700 block mb-1">
+                        วัน/เดือน/ปีที่เริ่มงานที่ต้องการแก้ไข
+                      </span>
+                      <span className="font-bold text-emerald-900 text-sm">
+                        {formatThaiDateBE(req.requestedHireDate)}
+                      </span>
+                      {newService && (
+                        <span className="block text-[11px] text-emerald-700 mt-1">
+                          อายุงานใหม่: <strong>{newService.label}</strong> ({vacRule.ruleLabel})
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* ช่องหมายเหตุ Admin (เฉพาะตอนสถานะ pending) */}
+                  {req.status === 'pending' && (
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        หมายเหตุผู้ดูแลระบบ (ไม่บังคับ)
+                      </label>
+                      <input
+                        type="text"
+                        value={hireDateRemark}
+                        onChange={(e) => setHireDateRemark(e.target.value)}
+                        placeholder="เช่น ตรวจสอบตรงตามระบบ DPIS แล้ว หรือระบุเหตุผลหากไม่อนุมัติ..."
+                        className="w-full px-3.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs sm:text-sm text-slate-800 focus:bg-white focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-600 outline-none"
+                      />
+                    </div>
+                  )}
+
+                  {req.adminRemark && req.status !== 'pending' && (
+                    <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700">
+                      <span className="font-semibold text-slate-500">หมายเหตุผู้ดูแลระบบ: </span>
+                      {req.adminRemark}
+                    </div>
+                  )}
+
+                  {/* ข้อความตรวจสอบที่ DPIS ด้านล่าง */}
+                  <div className="p-3.5 rounded-2xl bg-blue-50/80 border border-blue-200 text-xs text-blue-900 flex items-center justify-between flex-wrap gap-2">
+                    <span className="font-medium">
+                      สามารถตรวจสอบได้ที่{' '}
+                      <a
+                        href="https://dpis.cpd.go.th"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="font-bold text-blue-700 hover:text-blue-900 underline inline-flex items-center gap-1"
+                      >
+                        <span>https://dpis.cpd.go.th</span>
+                        <ExternalLink className="w-3.5 h-3.5" />
+                      </a>
+                    </span>
+                  </div>
+                </>
+              );
+            })()}
+          </div>
+
+          {/* Footer Buttons */}
+          <div className="px-6 py-4 bg-slate-50 border-t border-slate-100 flex items-center justify-end flex-wrap gap-2">
+            {hireDateModal.request?.status === 'pending' ? (
+              <>
+                <button
+                  type="button"
+                  disabled={isProcessingHireDate}
+                  onClick={() => handleDecideHireDateRequest('reject')}
+                  className="px-4 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-semibold flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  <span>ไม่อนุมัติ</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={isProcessingHireDate}
+                  onClick={() => handleDecideHireDateRequest('approve')}
+                  className="px-5 py-2 rounded-xl bg-[#2F855A] hover:bg-[#256F4A] text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm transition-colors disabled:opacity-50"
+                >
+                  {isProcessingHireDate ? (
+                    <div className="w-3.5 h-3.5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                  ) : (
+                    <Check className="w-3.5 h-3.5" />
+                  )}
+                  <span>ยืนยันการเปลี่ยนวันเริ่มงาน</span>
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setHireDateModal((prev) => ({ ...prev, isOpen: false }))}
+                className="px-4 py-2 rounded-xl bg-slate-200 hover:bg-slate-300 text-slate-700 text-xs font-semibold transition-colors"
+              >
+                ปิดหน้าต่าง
+              </button>
+            )}
           </div>
         </div>
       </div>

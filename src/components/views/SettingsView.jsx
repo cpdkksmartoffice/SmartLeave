@@ -22,14 +22,18 @@ import {
   Edit3,
   X,
   Clock,
+  Calendar,
+  AlertCircle,
 } from 'lucide-react';
 import { useLeave, getVacationEntitlement } from '../../context/LeaveContext';
 import { POSITIONS_BY_EMPLOYMENT_TYPE, JOB_TITLE_OPTIONS, DEPARTMENT_OPTIONS } from '../RegisterView';
+import ThaiDatePicker from '../ThaiDatePicker';
 import ValidationAlertModal from '../ValidationAlertModal';
 import {
   formatThaiDateBE,
   calculateServiceFromHireDate,
   resolveEffectiveYearsOfService,
+  getTodayThaiISO,
 } from '../../utils/thaiDate';
 
 const AVATAR_PRESETS = [
@@ -158,7 +162,7 @@ function extractThaiNameFields(user) {
 }
 
 export default function SettingsView() {
-  const { currentUser, updateUserProfile, resetToDefault, showToast, changeUserPassword } = useLeave();
+  const { currentUser, updateUserProfile, resetToDefault, showToast, changeUserPassword, fetchLiveDatabaseData } = useLeave();
   const isAdminOrApprover = currentUser?.role === 'admin' || currentUser?.role === 'approver';
 
   const initialTh = extractThaiNameFields(currentUser);
@@ -167,6 +171,8 @@ export default function SettingsView() {
   const standardPrefixes = ['นาย', 'นาง', 'นางสาว'];
   const [profileData, setProfileData] = useState(() => currentUser || null);
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
+  const [pendingHireDateReq, setPendingHireDateReq] = useState(null);
+  const [hireDateNoticeMsg, setHireDateNoticeMsg] = useState('');
 
   const [prefixChoice, setPrefixChoice] = useState(() => {
     const p = initialTh.prefix?.trim();
@@ -190,6 +196,7 @@ export default function SettingsView() {
     englishName: initialEn.englishName,
     gender: normalizeGender(currentUser),
     employmentType: currentUser?.employmentType || 'ข้าราชการ',
+    hireDate: currentUser?.hireDate ?? currentUser?.hire_date ?? '',
     yearsOfService: Number(currentUser?.yearsOfService ?? currentUser?.years_of_service ?? 0),
     title: currentUser?.title || currentUser?.position || '',
     department: currentUser?.department || '',
@@ -256,6 +263,7 @@ export default function SettingsView() {
           englishName: en.englishName,
           gender: normalizeGender(userToUse),
           employmentType: userToUse.employmentType || 'ข้าราชการ',
+          hireDate: userToUse.hireDate ?? userToUse.hire_date ?? '',
           yearsOfService: Number(userToUse.yearsOfService ?? userToUse.years_of_service ?? 0),
           title: userToUse.title || userToUse.position || '',
           department: userToUse.department || '',
@@ -278,8 +286,26 @@ export default function SettingsView() {
     }
   };
 
+  const fetchPendingHireDateRequest = async () => {
+    try {
+      if (api && api.getHireDateRequests) {
+        const res = await api.getHireDateRequests().catch(() => null);
+        if (res && res.success && Array.isArray(res.requests)) {
+          const myUid = Number(currentUser?.raw_id || currentUser?.userId || String(currentUser?.id || '').replace(/^usr-/, ''));
+          const pending = res.requests.find(
+            (r) => r.status === 'pending' && (!myUid || Number(r.userId) === myUid)
+          );
+          setPendingHireDateReq(pending || null);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  };
+
   useEffect(() => {
     fetchFreshProfileFromDb(false);
+    fetchPendingHireDateRequest();
   }, []);
 
   const openEditModal = () => {
@@ -311,6 +337,7 @@ export default function SettingsView() {
       englishName: en.englishName,
       gender: normalizeGender(active),
       employmentType: active?.employmentType || 'ข้าราชการ',
+      hireDate: active?.hireDate ?? active?.hire_date ?? '',
       yearsOfService: Number(active?.yearsOfService ?? active?.years_of_service ?? 0),
       title: active?.title || active?.position || '',
       department: active?.department || '',
@@ -445,6 +472,7 @@ export default function SettingsView() {
       englishName: en.englishName,
       gender: normalizeGender(currentUser),
       employmentType: currentUser.employmentType || 'ข้าราชการ',
+      hireDate: currentUser.hireDate ?? currentUser.hire_date ?? '',
       yearsOfService: Number(currentUser.yearsOfService ?? currentUser.years_of_service ?? 0),
       title: currentUser.title || currentUser.position || '',
       department: currentUser.department || '',
@@ -518,6 +546,16 @@ export default function SettingsView() {
       name: fullThaiName || formData.name,
     };
 
+    const currentSavedHireDate = String(
+      profileData?.hireDate ?? profileData?.hire_date ?? currentUser?.hireDate ?? currentUser?.hire_date ?? ''
+    ).trim();
+    const nextHireDateInput = String(formData.hireDate || '').trim();
+    const hasHireDateChange = Boolean(nextHireDateInput && nextHireDateInput !== currentSavedHireDate);
+
+    // การแก้ไขวัน/เดือน/ปีที่เริ่มงานในหน้าข้อมูลส่วนตัวต้องส่งแจ้งเตือนให้ Admin ยืนยันก่อนเสมอ
+    delete payload.hireDate;
+    delete payload.hire_date;
+
     if (isAdminOrApprover) {
       payload.yearsOfService = Math.max(0, Number(formData.yearsOfService) || 0);
     } else {
@@ -525,8 +563,6 @@ export default function SettingsView() {
       delete payload.employmentType;
       delete payload.yearsOfService;
       delete payload.years_of_service;
-      delete payload.hireDate;
-      delete payload.hire_date;
       delete payload.role;
       delete payload.roleId;
       delete payload.role_id;
@@ -536,20 +572,45 @@ export default function SettingsView() {
       setIsSavingProfile(true);
       try {
         const res = await updateUserProfile(payload);
-        if (res) {
+        let hireDateReqSuccess = false;
+        if (hasHireDateChange && api && api.requestHireDateChange) {
+          try {
+            const reqRes = await api.requestHireDateChange(nextHireDateInput);
+            if (reqRes && reqRes.success) {
+              hireDateReqSuccess = true;
+              setPendingHireDateReq(reqRes.request || {
+                oldHireDate: currentSavedHireDate,
+                requestedHireDate: nextHireDateInput,
+                status: 'pending',
+              });
+              const notice = `ส่งข้อความแจ้งเตือนคำขอแก้ไขวันเริ่มงานเป็น ${formatThaiDateBE(nextHireDateInput)} ไปยังผู้ดูแลระบบเพื่อตรวจสอบและยืนยันแล้ว`;
+              setHireDateNoticeMsg(notice);
+              if (showToast) showToast(notice, 'success');
+              if (fetchLiveDatabaseData) fetchLiveDatabaseData(true).catch(() => {});
+            } else {
+              const errMsg = reqRes?.message || 'ไม่สามารถส่งคำขอแก้ไขวันเริ่มงานได้';
+              if (showToast) showToast(errMsg, 'error');
+            }
+          } catch (reqErr) {
+            if (showToast) showToast(reqErr.message || 'ไม่สามารถส่งคำขอแก้ไขวันเริ่มงานได้', 'error');
+          }
+        }
+
+        if (res || hireDateReqSuccess) {
           isFormDirtyRef.current = false;
-          const merged = { ...(profileData || {}), ...payload, ...res };
+          const merged = { ...(profileData || {}), ...payload, ...(res || {}), hireDate: currentSavedHireDate };
           setProfileData(merged);
           setFormData((prev) => ({
             ...prev,
             ...merged,
-            email: res.email || cleanEmail,
-            title: res.title || res.position || payload.title,
-            department: res.department || payload.department,
+            hireDate: currentSavedHireDate,
+            email: res?.email || cleanEmail,
+            title: res?.title || res?.position || payload.title,
+            department: res?.department || payload.department,
           }));
           setIsEditModalOpen(false);
           setSavedSuccess(true);
-          setTimeout(() => setSavedSuccess(false), 3000);
+          setTimeout(() => setSavedSuccess(false), 5000);
         }
       } finally {
         setIsSavingProfile(false);
@@ -650,7 +711,7 @@ export default function SettingsView() {
           <div>
             <p className="font-medium">บันทึกข้อมูลส่วนบุคคลเรียบร้อยแล้ว!</p>
             <p className="text-xs text-emerald-700 font-normal">
-              ข้อมูลชื่อ เพศ ตำแหน่ง และแผนกของท่านได้รับการอัปเดตลงระบบเรียบร้อยแล้ว
+              {hireDateNoticeMsg || 'ข้อมูลชื่อ เพศ ตำแหน่ง และแผนกของท่านได้รับการอัปเดตลงระบบเรียบร้อยแล้ว'}
             </p>
           </div>
         </div>
@@ -755,6 +816,14 @@ export default function SettingsView() {
                 <p className="text-[11px] text-emerald-700 font-normal mt-0.5">
                   สิทธิ์ลาพักผ่อน: {getVacationEntitlement(displayUser.employmentType || 'ข้าราชการ', effYears).ruleLabel}
                 </p>
+                {pendingHireDateReq && (
+                  <div className="mt-2 px-2.5 py-1.5 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-800 flex items-center gap-1.5">
+                    <AlertCircle className="w-3.5 h-3.5 text-amber-600 flex-shrink-0" />
+                    <span>
+                      คำขอเปลี่ยนวันเริ่มงานเป็น <strong>{formatThaiDateBE(pendingHireDateReq.requestedHireDate)}</strong> รอผู้ดูแลระบบยืนยัน
+                    </span>
+                  </div>
+                )}
               </div>
             );
           })()}
@@ -1163,7 +1232,7 @@ export default function SettingsView() {
                 </div>
               </div>
 
-              {/* Row 4: ประเภทการจ้างงาน และ อายุงาน */}
+              {/* Row 4: ประเภทการจ้างงาน และ วัน/เดือน/ปีที่เริ่มงาน */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="block font-semibold text-slate-700 mb-1">
@@ -1189,39 +1258,63 @@ export default function SettingsView() {
                 </div>
 
                 <div>
-                  <label className="block font-semibold text-slate-700 mb-1">
-                    อายุงาน (ปี)
-                    {!isAdminOrApprover && (
-                      <span className="ml-1.5 text-[11px] font-normal text-slate-400">(แก้ไขได้โดยผู้ดูแลระบบเท่านั้น)</span>
-                    )}
+                  <label className="block font-semibold text-slate-700 mb-1 flex items-center gap-1.5">
+                    <Calendar className="w-3.5 h-3.5 text-emerald-600" />
+                    <span>วัน/เดือน/ปีที่เริ่มงาน (พ.ศ.)</span>
                   </label>
-                  <div className="relative">
-                    <Clock className="w-4 h-4 text-slate-400 absolute left-3.5 top-3 pointer-events-none" />
-                    <input
-                      type="number"
-                      min="0"
-                      max="60"
-                      step="1"
-                      disabled={!isAdminOrApprover}
-                      value={formData.yearsOfService}
-                      onChange={(e) => {
-                        if (isAdminOrApprover) setFormData({ ...formData, yearsOfService: e.target.value });
-                      }}
-                      className={`w-full pl-10 pr-10 py-2.5 bg-slate-50 border border-slate-200 rounded-xl outline-none focus:bg-white focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-600 text-slate-800 transition-all ${
-                        !isAdminOrApprover ? 'cursor-not-allowed opacity-70' : ''
-                      }`}
-                      placeholder="เช่น 0, 5, 12"
-                    />
-                    <span className="absolute right-3.5 top-3 text-xs text-slate-400 pointer-events-none">ปี</span>
-                  </div>
+                  <ThaiDatePicker
+                    value={formData.hireDate}
+                    disableHolidays={false}
+                    disableWeekends={false}
+                    yearRangePast={60}
+                    yearRangeFuture={1}
+                    max={getTodayThaiISO()}
+                    placeholder="เลือกวัน/เดือน/ปีที่เริ่มงาน"
+                    onChange={(isoVal) => {
+                      updateFormField((prev) => ({
+                        ...prev,
+                        hireDate: isoVal,
+                      }));
+                    }}
+                  />
                 </div>
               </div>
+
+              {(() => {
+                const origHire = String(
+                  profileData?.hireDate ?? profileData?.hire_date ?? currentUser?.hireDate ?? currentUser?.hire_date ?? ''
+                ).trim();
+                const isHireChanged = Boolean(formData.hireDate && formData.hireDate !== origHire);
+                if (!isHireChanged) return null;
+                const calcNew = calculateServiceFromHireDate(formData.hireDate);
+                return (
+                  <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 flex items-start gap-2 animate-in fade-in">
+                    <AlertCircle className="w-4 h-4 text-amber-600 flex-shrink-0 mt-0.5" />
+                    <div className="space-y-0.5">
+                      <p className="font-semibold">
+                        การแก้ไขวัน/เดือน/ปีที่เริ่มงานต้องรอผู้ดูแลระบบยืนยันก่อนมีผล
+                      </p>
+                      <p className="text-[11px] text-amber-800">
+                        เมื่อกดบันทึก ระบบจะส่งข้อความแจ้งเตือนไปยังผู้ดูแลระบบเพื่อตรวจสอบและยืนยันการเปลี่ยนเป็น{' '}
+                        <strong>{formatThaiDateBE(formData.hireDate)}</strong>
+                        {calcNew ? ` (อายุงาน ${calcNew.label})` : ''}
+                      </p>
+                    </div>
+                  </div>
+                );
+              })()}
 
               <div className="px-3.5 py-2 rounded-xl bg-emerald-50/70 border border-emerald-200/80 text-xs text-emerald-800 flex items-center space-x-2">
                 <Clock className="w-4 h-4 text-emerald-600 flex-shrink-0" />
                 <span>
                   สิทธิ์ลาพักผ่อน ({formData.employmentType}):{' '}
-                  {getVacationEntitlement(formData.employmentType, formData.yearsOfService).ruleLabel}
+                  {getVacationEntitlement(
+                    formData.employmentType,
+                    resolveEffectiveYearsOfService({
+                      hireDate: formData.hireDate,
+                      yearsOfService: formData.yearsOfService,
+                    })
+                  ).ruleLabel}
                 </span>
               </div>
 

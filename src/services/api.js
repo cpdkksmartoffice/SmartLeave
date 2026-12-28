@@ -415,6 +415,38 @@ class ApiService {
       body: JSON.stringify(config || {}),
     });
   }
+
+  // ==========================================
+  // 9. คำขอแก้ไขวัน/เดือน/ปีที่เริ่มงาน (ต้องให้ Admin ยืนยัน)
+  // ==========================================
+  async requestHireDateChange(requestedHireDate) {
+    return this.request('/hire-date-requests', {
+      method: 'POST',
+      body: JSON.stringify({ requestedHireDate }),
+    });
+  }
+
+  async getHireDateRequests() {
+    return this.request('/hire-date-requests');
+  }
+
+  async getHireDateRequestById(requestId) {
+    return this.request(`/hire-date-requests/${encodeURIComponent(requestId)}`);
+  }
+
+  async approveHireDateRequest(requestId, remark = '') {
+    return this.request(`/hire-date-requests/${encodeURIComponent(requestId)}/approve`, {
+      method: 'POST',
+      body: JSON.stringify({ remark }),
+    });
+  }
+
+  async rejectHireDateRequest(requestId, remark = '') {
+    return this.request(`/hire-date-requests/${encodeURIComponent(requestId)}/reject`, {
+      method: 'POST',
+      body: JSON.stringify({ remark }),
+    });
+  }
 }
 
 export const api = new ApiService();
