@@ -229,6 +229,25 @@ CREATE TABLE IF NOT EXISTS trash_bin (
 CREATE INDEX IF NOT EXISTS idx_trash_bin_expires ON trash_bin(expires_at);
 CREATE INDEX IF NOT EXISTS idx_trash_bin_deleted ON trash_bin(deleted_at);
 
+CREATE TABLE IF NOT EXISTS hire_date_change_requests (
+    request_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    employee_code TEXT,
+    employee_name TEXT NOT NULL,
+    department TEXT,
+    position TEXT,
+    employment_type TEXT,
+    old_hire_date TEXT,
+    requested_hire_date TEXT NOT NULL,
+    status TEXT DEFAULT 'pending',
+    admin_remark TEXT,
+    decided_by INTEGER,
+    decided_at TEXT,
+    created_at TEXT DEFAULT (datetime('now', '+7 hours'))
+);
+CREATE INDEX IF NOT EXISTS idx_hire_date_req_user ON hire_date_change_requests(user_id);
+CREATE INDEX IF NOT EXISTS idx_hire_date_req_status ON hire_date_change_requests(status);
+
 -- ---------------------------------------------------------------------
 -- 6. ดัชนี (INDEXES)
 -- ---------------------------------------------------------------------

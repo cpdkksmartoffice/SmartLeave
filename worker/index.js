@@ -1749,6 +1749,25 @@ async function autoMigrateDatabase(db) {
   `).run().catch(() => { });
 
   await db.prepare(`
+    CREATE TABLE IF NOT EXISTS hire_date_change_requests (
+      request_id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      employee_code TEXT,
+      employee_name TEXT NOT NULL,
+      department TEXT,
+      position TEXT,
+      employment_type TEXT,
+      old_hire_date TEXT,
+      requested_hire_date TEXT NOT NULL,
+      status TEXT DEFAULT 'pending',
+      admin_remark TEXT,
+      decided_by INTEGER,
+      decided_at TEXT,
+      created_at TEXT DEFAULT (datetime('now', '+7 hours'))
+    )
+  `).run().catch(() => { });
+
+  await db.prepare(`
     CREATE TABLE IF NOT EXISTS announcements (
       announcement_id INTEGER PRIMARY KEY AUTOINCREMENT,
       title TEXT NOT NULL,
@@ -7592,6 +7611,296 @@ export async function onRequest(context) {
           message: `เกิดข้อผิดพลาดในการบันทึกข้อมูลลงฐานข้อมูล D1: ${dbErr.message}`,
         }, 500);
       }
+    }
+
+    // -------------------------------------------------------------
+    // 9.5 คำขอแก้ไขวัน/เดือน/ปีที่เริ่มงาน (ต้องแจ้งเตือนและให้ Admin ยืนยัน)
+    // POST /api/hire-date-requests
+    // GET  /api/hire-date-requests
+    // GET  /api/hire-date-requests/:id
+    // POST /api/hire-date-requests/:id/approve
+    // POST /api/hire-date-requests/:id/reject
+    // -------------------------------------------------------------
+    if (path === '/hire-date-requests' && method === 'POST') {
+      const body = await request.json().catch(() => ({}));
+      const rawRequested = body.requestedHireDate ?? body.hireDate ?? body.hire_date ?? '';
+      const requestedHireDate = typeof rawRequested === 'string' ? rawRequested.trim() : '';
+
+      if (!requestedHireDate || !isValidIsoDate(requestedHireDate)) {
+        return jsonResponse({
+          success: false,
+          message: 'กรุณาระบุวัน/เดือน/ปีที่เริ่มงานที่ต้องการแก้ไขให้ถูกต้อง (YYYY-MM-DD)',
+        }, 400);
+      }
+
+      const targetUser = await env.DB.prepare(`
+        SELECT u.*, d.name_th as department_name
+        FROM users u
+        LEFT JOIN departments d ON u.department_id = d.department_id
+        WHERE u.user_id = ?
+        LIMIT 1
+      `).bind(authUser.userId).first().catch(() => null);
+
+      if (!targetUser || !targetUser.user_id) {
+        return jsonResponse({ success: false, message: 'ไม่พบข้อมูลผู้ใช้งานในระบบ' }, 404);
+      }
+
+      const oldHireDate = String(targetUser.hire_date || '').trim();
+      if (oldHireDate && oldHireDate === requestedHireDate) {
+        return jsonResponse({
+          success: false,
+          message: 'วันเริ่มงานที่ระบุตรงกับข้อมูลเดิมอยู่แล้ว',
+        }, 400);
+      }
+
+      const employeeName = `${targetUser.prefix || ''}${targetUser.first_name || ''} ${targetUser.last_name || ''}`.trim() || targetUser.email || 'พนักงาน';
+      const deptName = targetUser.department_name || 'สำนักงานสหกรณ์จังหวัดขอนแก่น';
+      const posName = targetUser.position || 'เจ้าหน้าที่';
+      const empType = targetUser.employment_type || 'ข้าราชการ';
+
+      // ยกเลิกคำขอเดิมที่ยังค้างอยู่ของผู้ใช้คนเดียวกัน เพื่อใช้คำขอล่าสุดแทน
+      await env.DB.prepare(`
+        UPDATE hire_date_change_requests
+        SET status = 'superseded'
+        WHERE user_id = ? AND status = 'pending'
+      `).bind(targetUser.user_id).run().catch(() => { });
+
+      const ins = await env.DB.prepare(`
+        INSERT INTO hire_date_change_requests (
+          user_id, employee_code, employee_name, department, position, employment_type,
+          old_hire_date, requested_hire_date, status, created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', datetime('now', '+7 hours'))
+      `).bind(
+        targetUser.user_id,
+        targetUser.employee_code || '',
+        employeeName,
+        deptName,
+        posName,
+        empType,
+        oldHireDate || null,
+        requestedHireDate
+      ).run();
+
+      const newReqId = ins?.meta?.last_row_id || ins?.meta?.lastRowId;
+      const oldThai = oldHireDate ? formatThaiDateBE(oldHireDate) : 'ยังไม่ได้ระบุ';
+      const newThai = formatThaiDateBE(requestedHireDate);
+
+      // แจ้งเตือนผู้ดูแลระบบ (Admin) เพื่อตรวจสอบและกดยืนยันการเปลี่ยนวันเริ่มงาน
+      const adminTitle = `มีคำขอแก้ไขวันเริ่มงานจาก ${employeeName}`;
+      const adminDesc = `พนักงาน: ${employeeName} ขอแก้ไขวันเริ่มงานเป็น ${newThai} (เดิม: ${oldThai}) — กรุณาตรวจสอบและยืนยันการเปลี่ยน สามารถตรวจสอบได้ที่ https://dpis.cpd.go.th`;
+      await env.DB.prepare(`
+        INSERT INTO notifications (user_id, title, description, type, link_url, is_read, target_role, created_at)
+        VALUES (?, ?, ?, 'hire_date_request', ?, 0, 'admin', datetime('now', '+7 hours'))
+      `).bind(
+        targetUser.user_id,
+        adminTitle,
+        adminDesc,
+        `/hire-date-request/${newReqId}`
+      ).run().catch(() => { });
+
+      // แจ้งเตือนกลับไปยังพนักงานเจ้าของคำขอ
+      await env.DB.prepare(`
+        INSERT INTO notifications (user_id, title, description, type, link_url, is_read, target_role, created_at)
+        VALUES (?, ?, ?, 'pending', '/settings', 0, 'employee', datetime('now', '+7 hours'))
+      `).bind(
+        targetUser.user_id,
+        'ส่งคำขอแก้ไขวันเริ่มงานแล้ว',
+        `ระบบได้ส่งคำขอแก้ไขวันเริ่มงานเป็น ${newThai} ไปยังผู้ดูแลระบบเพื่อตรวจสอบและยืนยันแล้ว`
+      ).run().catch(() => { });
+
+      return jsonResponse({
+        success: true,
+        message: 'ส่งข้อความแจ้งเตือนคำขอแก้ไขวันเริ่มงานไปยังผู้ดูแลระบบเพื่อยืนยันแล้ว',
+        request: {
+          id: newReqId,
+          userId: targetUser.user_id,
+          employeeCode: targetUser.employee_code || '',
+          employeeName,
+          department: deptName,
+          position: posName,
+          employmentType: empType,
+          oldHireDate: oldHireDate || '',
+          requestedHireDate,
+          status: 'pending',
+          verifyUrl: 'https://dpis.cpd.go.th',
+        },
+      });
+    }
+
+    if (path === '/hire-date-requests' && method === 'GET') {
+      const q = authUser.isAdmin
+        ? await env.DB.prepare(`
+            SELECT * FROM hire_date_change_requests
+            ORDER BY created_at DESC, request_id DESC
+            LIMIT 100
+          `).all().catch(() => ({ results: [] }))
+        : await env.DB.prepare(`
+            SELECT * FROM hire_date_change_requests
+            WHERE user_id = ?
+            ORDER BY created_at DESC, request_id DESC
+            LIMIT 20
+          `).bind(authUser.userId).all().catch(() => ({ results: [] }));
+
+      const items = (q.results || []).map((r) => ({
+        id: r.request_id,
+        userId: r.user_id,
+        employeeCode: r.employee_code || '',
+        employeeName: r.employee_name || '',
+        department: r.department || '',
+        position: r.position || '',
+        employmentType: r.employment_type || 'ข้าราชการ',
+        oldHireDate: r.old_hire_date || '',
+        requestedHireDate: r.requested_hire_date || '',
+        status: r.status || 'pending',
+        adminRemark: r.admin_remark || '',
+        decidedBy: r.decided_by || null,
+        decidedAt: r.decided_at || '',
+        createdAt: r.created_at || '',
+        verifyUrl: 'https://dpis.cpd.go.th',
+      }));
+      return jsonResponse({ success: true, requests: items });
+    }
+
+    if (path.match(/^\/hire-date-requests\/(\d+)$/) && method === 'GET') {
+      const reqId = Number(path.match(/^\/hire-date-requests\/(\d+)$/)[1]);
+      const row = await env.DB.prepare(`
+        SELECT r.*, u.hire_date as current_hire_date, u.employment_type as current_emp_type
+        FROM hire_date_change_requests r
+        LEFT JOIN users u ON r.user_id = u.user_id
+        WHERE r.request_id = ?
+        LIMIT 1
+      `).bind(reqId).first().catch(() => null);
+
+      if (!row) {
+        return jsonResponse({ success: false, message: 'ไม่พบคำขอแก้ไขวันเริ่มงานนี้' }, 404);
+      }
+      if (!authUser.isAdmin && Number(row.user_id) !== Number(authUser.userId)) {
+        return jsonResponse({ success: false, message: 'ไม่มีสิทธิ์เข้าถึงคำขอนี้' }, 403);
+      }
+
+      return jsonResponse({
+        success: true,
+        request: {
+          id: row.request_id,
+          userId: row.user_id,
+          employeeCode: row.employee_code || '',
+          employeeName: row.employee_name || '',
+          department: row.department || '',
+          position: row.position || '',
+          employmentType: row.current_emp_type || row.employment_type || 'ข้าราชการ',
+          oldHireDate: row.old_hire_date || '',
+          currentHireDate: row.current_hire_date || '',
+          requestedHireDate: row.requested_hire_date || '',
+          status: row.status || 'pending',
+          adminRemark: row.admin_remark || '',
+          decidedBy: row.decided_by || null,
+          decidedAt: row.decided_at || '',
+          createdAt: row.created_at || '',
+          verifyUrl: 'https://dpis.cpd.go.th',
+        },
+      });
+    }
+
+    if (path.match(/^\/hire-date-requests\/(\d+)\/(approve|reject)$/) && method === 'POST') {
+      if (!authUser.isAdmin) {
+        return jsonResponse({ success: false, message: 'เฉพาะผู้ดูแลระบบเท่านั้นที่สามารถยืนยันหรือปฏิเสธคำขอได้' }, 403);
+      }
+      const m = path.match(/^\/hire-date-requests\/(\d+)\/(approve|reject)$/);
+      const reqId = Number(m[1]);
+      const action = m[2]; // 'approve' | 'reject'
+      const body = await request.json().catch(() => ({}));
+      const adminRemark = typeof body.remark === 'string' ? body.remark.trim() : '';
+
+      const row = await env.DB.prepare('SELECT * FROM hire_date_change_requests WHERE request_id = ? LIMIT 1')
+        .bind(reqId).first().catch(() => null);
+      if (!row) {
+        return jsonResponse({ success: false, message: 'ไม่พบคำขอแก้ไขวันเริ่มงานนี้' }, 404);
+      }
+      if (row.status !== 'pending') {
+        return jsonResponse({
+          success: false,
+          message: row.status === 'approved'
+            ? 'คำขอนี้ได้รับการยืนยันไปแล้ว'
+            : 'คำขอนี้ถูกดำเนินการไปแล้ว',
+        }, 400);
+      }
+
+      const newThai = formatThaiDateBE(row.requested_hire_date);
+      const nextStatus = action === 'approve' ? 'approved' : 'rejected';
+
+      if (action === 'approve') {
+        const userRow = await env.DB.prepare('SELECT * FROM users WHERE user_id = ? LIMIT 1')
+          .bind(row.user_id).first().catch(() => null);
+        if (!userRow) {
+          return jsonResponse({ success: false, message: 'ไม่พบบัญชีพนักงานในฐานข้อมูล' }, 404);
+        }
+
+        const nextYears = resolveUserYearsOfService(row.requested_hire_date, 0);
+        await env.DB.prepare(`
+          UPDATE users
+          SET hire_date = ?,
+              years_of_service = ?,
+              updated_at = datetime('now', '+7 hours')
+          WHERE user_id = ?
+        `).bind(row.requested_hire_date, nextYears, row.user_id).run();
+
+        // อัปเดตสิทธิ์วันลาพักผ่อนประจำปีตามอายุงานใหม่อัตโนมัติ
+        const empType = userRow.employment_type || row.employment_type || 'ข้าราชการ';
+        const nextVacLimit = getVacationQuotaByRule(empType, nextYears);
+        const curYear = extractFiscalYear();
+        const curVacRow = await env.DB.prepare(
+          'SELECT used_days FROM employee_leave_quotas WHERE user_id = ? AND leave_type_id = 1 AND fiscal_year = ? LIMIT 1'
+        ).bind(row.user_id, curYear).first().catch(() => null);
+        const usedVac = Number(curVacRow?.used_days ?? 0);
+        const remVac = Math.max(0, nextVacLimit - usedVac);
+        await upsertEmployeeQuotaType(env.DB, row.user_id, 1, curYear, nextVacLimit, nextVacLimit, usedVac, remVac);
+      }
+
+      await env.DB.prepare(`
+        UPDATE hire_date_change_requests
+        SET status = ?,
+            admin_remark = ?,
+            decided_by = ?,
+            decided_at = datetime('now', '+7 hours')
+        WHERE request_id = ?
+      `).bind(nextStatus, adminRemark || null, authUser.userId, reqId).run();
+
+      // ทำเครื่องหมายอ่านการแจ้งเตือนฝั่ง Admin ของคำขอนี้
+      await env.DB.prepare(`
+        UPDATE notifications
+        SET is_read = 1
+        WHERE link_url = ? AND target_role = 'admin'
+      `).bind(`/hire-date-request/${reqId}`).run().catch(() => { });
+
+      // แจ้งเตือนผลกลับไปยังพนักงาน
+      await env.DB.prepare(`
+        INSERT INTO notifications (user_id, title, description, type, link_url, is_read, target_role, created_at)
+        VALUES (?, ?, ?, ?, '/settings', 0, 'employee', datetime('now', '+7 hours'))
+      `).bind(
+        row.user_id,
+        action === 'approve' ? 'อนุมัติการแก้ไขวันเริ่มงานแล้ว' : 'ไม่อนุมัติคำขอแก้ไขวันเริ่มงาน',
+        action === 'approve'
+          ? `ผู้ดูแลระบบยืนยันเปลี่ยนวันเริ่มงานของท่านเป็น ${newThai} เรียบร้อยแล้ว${adminRemark ? ` (หมายเหตุ: ${adminRemark})` : ''}`
+          : `คำขอเปลี่ยนวันเริ่มงานเป็น ${newThai} ไม่ได้รับการอนุมัติ${adminRemark ? ` (เหตุผล: ${adminRemark})` : ''}`,
+        action === 'approve' ? 'approved' : 'rejected'
+      ).run().catch(() => { });
+
+      return jsonResponse({
+        success: true,
+        message: action === 'approve'
+          ? `ยืนยันเปลี่ยนวันเริ่มงานของ ${row.employee_name} เป็น ${newThai} เรียบร้อยแล้ว`
+          : `ปฏิเสธคำขอแก้ไขวันเริ่มงานของ ${row.employee_name} เรียบร้อยแล้ว`,
+        request: {
+          id: row.request_id,
+          userId: row.user_id,
+          employeeName: row.employee_name,
+          oldHireDate: row.old_hire_date || '',
+          requestedHireDate: row.requested_hire_date,
+          status: nextStatus,
+          adminRemark,
+        },
+      });
     }
 
     // -------------------------------------------------------------
