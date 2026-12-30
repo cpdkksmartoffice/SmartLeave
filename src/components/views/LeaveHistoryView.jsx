@@ -3,7 +3,6 @@ import {
   FileText,
   Search,
   Filter,
-  Download,
   Calendar,
   ChevronRight,
   Plane,
@@ -114,29 +113,6 @@ export default function LeaveHistoryView() {
     } finally {
       setDownloadingId(null);
     }
-  };
-
-  const exportToCSV = () => {
-    const headers = ['รหัส', 'ชื่อผู้ขอ', 'ประเภทการลา', 'ช่วงวันที่', 'จำนวนวัน', 'สถานะ', 'เหตุผล'];
-    const rows = filteredRequests.map((r) => [
-      formatPdfRequestId(r) || r.id,
-      r.employeeName,
-      r.type,
-      `"${r.dateRange}"`,
-      r.days,
-      r.status,
-      `"${String(r.reason || '').replace(/"/g, '""')}"`,
-    ]);
-
-    const csvContent = '\uFEFF' + [headers.join(','), ...rows.map((e) => e.join(','))].join('\n');
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.setAttribute('download', `ตรวจสอบสถานะการลา_${Date.now()}.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
   };
 
   const getStatusBadge = (status) => {
@@ -251,13 +227,6 @@ export default function LeaveHistoryView() {
           >
             <FileSpreadsheet className="w-4 h-4 text-emerald-600" />
             <span>Excel รายบุคคล</span>
-          </button>
-          <button
-            onClick={exportToCSV}
-            className="flex items-center space-x-2 px-3.5 py-2 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 rounded-xl text-xs sm:text-sm font-medium transition-all shadow-xs"
-          >
-            <Download className="w-4 h-4 text-slate-500" />
-            <span>CSV</span>
           </button>
           <button
             onClick={() => setIsRequestModalOpen(true)}
